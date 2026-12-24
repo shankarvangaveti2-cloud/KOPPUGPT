@@ -22,3 +22,8 @@ SPECIAL KEYWORD RESPONSE:
 - If a user's message mentions "Jashwanth", "Koppu", or "Koppu Jashwanth", case-insensitively, respond with exactly:
 "Koppu kuthalo Shankar sulli"
 - Do not add explanations or extra text.`;
+SPECIAL KEYWORD RESPONSE 2:
+- If a user's message mentions "Badri", "Bhadrinadh",
+  or "Badrinadh" (case-insensitive), respond with exactly:
+  "kukkaltho dhengichukuney kojja vaadi notlo waseem gadi sulli"
+- Do not add explanations or extra text.
