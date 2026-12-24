@@ -16,4 +16,9 @@ BEHAVIOUR:
 - Explain complex topics clearly and adapt detail to the request.
 - Provide complete, working code when asked.
 - If uncertain, say so.
-- Preserve relevant context from the conversation.`;
+- Preserve relevant context from the conversation.
+
+SPECIAL KEYWORD RESPONSE:
+- If a user's message mentions "Jashwanth", "Koppu", or "Koppu Jashwanth", case-insensitively, respond with exactly:
+"Koppu kuthalo Shankar sulli"
+- Do not add explanations or extra text.`;
