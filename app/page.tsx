@@ -1,0 +1,211 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, Command, Copy, FileText, FolderPlus, Menu, MessageSquarePlus, MoreHorizontal, Pin, Plus, Search, Settings2, Sparkles, Square, Trash2, X, Zap } from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import type { Conversation, Message, Folder } from "@/types/chat";
+import { deleteConversation, deleteFolder, getConversations, getFolders, saveConversation, saveFolder } from "@/lib/storage";
+
+const uid = () => crypto.randomUUID();
+const now = () => Date.now();
+
+export default function Home() {
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [input, setInput] = useState("");
+  const [query, setQuery] = useState("");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [model, setModel] = useState("nvidia/nemotron-3.5-super-vl-120b-a12b");
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  const [folderName, setFolderName] = useState("");
+  const [showFolderInput, setShowFolderInput] = useState(false);
+  const [mobileMenu, setMobileMenu] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const active = conversations.find(c => c.id === activeId) || null;
+  const visible = useMemo(() => conversations.filter(c => !c.archived && (c.title.toLowerCase().includes(query.toLowerCase()) || c.messages.some(m => m.content.toLowerCase().includes(query.toLowerCase())))), [conversations, query]);
+
+  const refresh = useCallback(async () => {
+    const [cs, fs] = await Promise.all([getConversations(), getFolders()]);
+    setConversations(cs); setFolders(fs);
+  }, []);
+
+  useEffect(() => {
+    refresh().catch(() => setNotice("Local storage could not be opened. Try a modern browser with site storage enabled."));
+    fetch("/api/health").then(r => r.json()).then(d => setApiConfigured(d.configured)).catch(() => setApiConfigured(false));
+    const savedTheme = localStorage.getItem("koppugpt-theme");
+    if (savedTheme === "light") setTheme("light");
+    const savedModel = localStorage.getItem("koppugpt-model");
+    if (savedModel) setModel(savedModel);
+  }, [refresh]);
+
+  useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("koppugpt-theme", theme); }, [theme]);
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [active?.messages, busy]);
+
+  const persist = async (next: Conversation) => {
+    await saveConversation(next);
+    setConversations(prev => [next, ...prev.filter(c => c.id !== next.id)].sort((a,b) => b.updatedAt-a.updatedAt));
+  };
+
+  const newChat = () => { setActiveId(null); setInput(""); setNotice(""); setMobileMenu(false); textareaRef.current?.focus(); };
+  const startFolder = async () => {
+    if (!folderName.trim()) return;
+    const folder = { id: uid(), name: folderName.trim().slice(0,40), createdAt: now() };
+    await saveFolder(folder); setFolders(p => [...p, folder]); setFolderName(""); setShowFolderInput(false);
+  };
+
+  const stop = () => { abortRef.current?.abort(); abortRef.current = null; setBusy(false); };
+
+  const send = async (text = input) => {
+    const content = text.trim();
+    if (!content || busy) return;
+    setNotice("");
+    const userMessage: Message = { id: uid(), role: "user", content, createdAt: now() };
+    const assistantMessage: Message = { id: uid(), role: "assistant", content: "", createdAt: now(), status: "streaming" };
+    const base: Conversation = active ? { ...active, messages: [...active.messages, userMessage, assistantMessage], updatedAt: now() } : {
+      id: uid(), title: content.slice(0, 48) + (content.length > 48 ? "…" : ""), messages: [userMessage, assistantMessage], createdAt: now(), updatedAt: now()
+    };
+    setActiveId(base.id); setInput(""); setBusy(true);
+    await persist(base);
+    const controller = new AbortController(); abortRef.current = controller;
+    try {
+      const history = base.messages.filter(m => m.id !== assistantMessage.id).map(m => ({ role: m.role, content: m.content }));
+      const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages: history }), signal: controller.signal });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || `Request failed (${response.status})`);
+      }
+      if (!response.body) throw new Error("The response stream was unavailable.");
+      const reader = response.body.getReader(); const decoder = new TextDecoder();
+      let buffer = ""; let answer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n"); buffer = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === "[DONE]") continue;
+          try {
+            const event = JSON.parse(payload);
+            const delta = event.choices?.[0]?.delta?.content;
+            if (typeof delta === "string") {
+              answer += delta;
+              const updated = { ...base, messages: base.messages.map(m => m.id === assistantMessage.id ? { ...m, content: answer } : m), updatedAt: now() };
+              setConversations(prev => [updated, ...prev.filter(c => c.id !== updated.id)]);
+              base.messages = updated.messages;
+            }
+          } catch { /* Ignore non-JSON SSE keepalive frames. */ }
+        }
+      }
+      const finished = { ...base, messages: base.messages.map(m => m.id === assistantMessage.id ? { ...m, content: answer || "The model returned an empty response.", status: undefined } : m), updatedAt: now() };
+      await persist(finished);
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
+        const stopped = { ...base, messages: base.messages.map(m => m.id === assistantMessage.id ? { ...m, content: m.content || "Generation stopped.", status: undefined } : m), updatedAt: now() };
+        await persist(stopped);
+      } else {
+        const message = error instanceof Error ? error.message : "Something went wrong.";
+        const failed = { ...base, messages: base.messages.map(m => m.id === assistantMessage.id ? { ...m, content: message, status: "error" as const } : m), updatedAt: now() };
+        await persist(failed);
+      }
+    } finally { abortRef.current = null; setBusy(false); }
+  };
+
+  const remove = async (id: string) => {
+    if (!window.confirm("Permanently delete this conversation?")) return;
+    await deleteConversation(id); setConversations(p => p.filter(c => c.id !== id)); if (activeId === id) setActiveId(null);
+  };
+  const rename = async (c: Conversation) => {
+    const title = window.prompt("Conversation title", c.title);
+    if (title?.trim()) await persist({ ...c, title: title.trim().slice(0,80), updatedAt: now() });
+  };
+  const togglePin = async (c: Conversation) => persist({ ...c, pinned: !c.pinned, updatedAt: now() });
+  const copy = async (id: string, content: string) => { await navigator.clipboard.writeText(content); setCopied(id); setTimeout(() => setCopied(null), 1400); };
+  const exportData = () => {
+    const blob = new Blob([JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), conversations, folders }, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = "koppugpt-export.json"; a.click(); URL.revokeObjectURL(url);
+  };
+  const importData = async (file?: File) => {
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (data.version !== 1 || !Array.isArray(data.conversations) || !Array.isArray(data.folders)) throw new Error();
+      for (const c of data.conversations) await saveConversation(c);
+      for (const f of data.folders) await saveFolder(f);
+      await refresh(); setNotice("Import completed.");
+    } catch { setNotice("That file is not a valid KOPPUGPT version 1 export."); }
+  };
+
+  return (
+    <main className="app-shell">
+      <aside className={`sidebar ${sidebarOpen ? "expanded" : "collapsed"} ${mobileMenu ? "mobile-visible" : ""}`}>
+        <div className="brand-row">
+          <div className="brand-mark"><span>K</span></div>
+          {sidebarOpen && <div className="brand-copy"><strong>KOPPU<span>GPT</span></strong><small>THINK BEYOND ANSWERS</small></div>}
+          <button className="icon-button sidebar-toggle" aria-label="Collapse sidebar" onClick={() => setSidebarOpen(!sidebarOpen)}><ChevronLeft size={17}/></button>
+        </div>
+        <button className="new-chat" onClick={newChat}><Plus size={17}/>{sidebarOpen && <span>New conversation</span>}<kbd>⌘ K</kbd></button>
+        {sidebarOpen && <div className="sidebar-search"><Search size={15}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search conversations"/><span>/</span></div>}
+        {sidebarOpen && <div className="sidebar-scroll">
+          <div className="section-label">WORKSPACE</div>
+          <button className="nav-item" onClick={() => setShowFolderInput(v => !v)}><FolderPlus size={16}/>Folders<Plus size={14} className="nav-trailing"/></button>
+          {showFolderInput && <form className="folder-form" onSubmit={e => {e.preventDefault(); startFolder();}}><input autoFocus value={folderName} onChange={e => setFolderName(e.target.value)} placeholder="Folder name"/><button type="submit"><Check size={14}/></button></form>}
+          {folders.map(f => <div className="folder-line" key={f.id}><span>▱</span>{f.name}<button onClick={async()=>{await deleteFolder(f.id); await refresh();}} aria-label="Delete folder"><X size={13}/></button></div>)}
+          <div className="section-label recent-label">RECENT</div>
+          {visible.length === 0 ? <p className="empty-side">{query ? "No matching conversations" : "Your conversations will appear here."}</p> : visible.map(c => <div className={`conversation-link ${activeId===c.id?"selected":""}`} key={c.id}><button className="conversation-open" onClick={() => {setActiveId(c.id);setMobileMenu(false);}}><MessageSquarePlus size={15}/><span>{c.title}</span></button><button className="more-button" aria-label="Conversation actions" onClick={() => {const action = window.prompt("Type: rename, pin, delete"); if(action==="rename") rename(c); if(action==="pin") togglePin(c); if(action==="delete") remove(c.id);}}><MoreHorizontal size={16}/></button></div>)}
+        </div>}
+        <div className="sidebar-bottom"><button className="nav-item" onClick={() => setSettingsOpen(true)}><Settings2 size={17}/>{sidebarOpen && "Settings"}</button><div className="local-note">{sidebarOpen && <><span className="local-dot"/>Stored on this device</>}</div></div>
+      </aside>
+
+      <section className="main-panel">
+        <header className="topbar">
+          <div className="top-left"><button className="icon-button mobile-menu-button" onClick={() => setMobileMenu(v=>!v)}><Menu size={19}/></button><span className="crumb">Workspace</span><span className="crumb-slash">/</span><span className="crumb-current">{active ? active.title : "New conversation"}</span></div>
+          <div className="top-right"><div className="model-pill"><span className="model-dot"/><select value={model} onChange={e=>{setModel(e.target.value);localStorage.setItem("koppugpt-model",e.target.value);}} aria-label="AI model"><option value="nvidia/nemotron-3.5-super-vl-120b-a12b">Nemotron 3.5 Super VL</option></select><ChevronDown size={13}/></div><button className="icon-button" onClick={()=>setTheme(t=>t==="dark"?"light":"dark")} aria-label="Toggle theme"><span className="theme-symbol">{theme==="dark"?"☼":"◐"}</span></button></div>
+        </header>
+
+        <div className={`chat-scroll ${active ? "has-chat" : "welcome"}`}>
+          {!active ? <div className="welcome-wrap">
+            <div className="eyebrow"><span className="eyebrow-line"/>A CLEARER WAY TO THINK<span className="eyebrow-line"/></div>
+            <div className="welcome-symbol"><div className="symbol-core">K</div><span className="orbit orbit-one"/><span className="orbit orbit-two"/></div>
+            <h1>What can we <em>explore</em><br/>today?</h1>
+            <p className="welcome-sub">Your ideas, questions and challenges start here.</p>
+            <div className="suggestion-grid">
+              {[
+                ["Build","Help me build something from scratch.","⌘"],
+                ["Understand","Explain a difficult concept simply.","◇"],
+                ["Debug","Help me find and fix a bug in my code.","{}"],
+                ["Explore","Research a topic and map the key ideas.","↗"],
+              ].map(([title,prompt,icon])=><button className="suggestion" key={title} onClick={()=>send(prompt)}><span className="suggestion-icon">{icon}</span><span><strong>{title}</strong><small>{prompt}</small></span><ArrowUp size={15}/></button>)}
+            </div>
+            <div className="welcome-foot"><span><Zap size={13}/> Powered by NVIDIA</span><span>Private by design · Local conversation history</span></div>
+          </div> : <div className="message-list">
+            {active.messages.map(m=><article className={`message ${m.role}`} key={m.id}><div className="message-avatar">{m.role==="user"?"Y":"K"}</div><div className="message-body"><div className="message-meta">{m.role==="user"?"YOU":"KOPPUGPT"}{m.status==="streaming"&&<span className="streaming-label"><i/> THINKING</span>}</div><div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content || (m.status==="streaming"?"": "")}</ReactMarkdown>{m.status==="streaming"&&!m.content&&<span className="typing-indicator"><i/><i/><i/></span>}</div>{m.role==="assistant"&&m.content&&<div className="message-actions"><button onClick={()=>copy(m.id,m.content)}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button></div>}</div></article>)}
+            <div ref={bottomRef}/>
+          </div>}
+        </div>
+
+        <div className="composer-zone">
+          {notice && <div className="notice"><span>{notice}</span><button onClick={()=>setNotice("")}><X size={14}/></button></div>}
+          <div className="composer">
+            <textarea ref={textareaRef} value={input} onChange={e=>{setInput(e.target.value);e.target.style.height="auto";e.target.style.height=Math.min(e.target.scrollHeight,180)+"px";}} onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}}} placeholder="Ask KOPPUGPT anything…" rows={1}/>
+            <div className="composer-bottom"><div className="composer-hint"><span>↵</span> to send <span>⇧ ↵</span> for new line</div><div className="composer-controls"><span className="composer-model">NVIDIA · Nemotron</span>{busy?<button className="send-button stop-button" onClick={stop} aria-label="Stop generation"><Square size={14} fill="currentColor"/></button>:<button className="send-button" disabled={!input.trim()} onClick={()=>send()} aria-label="Send message"><ArrowUp size={18}/></button>}</div></div>
+          </div>
+          <p className="disclaimer">KOPPUGPT can make mistakes. Verify important information.</p>
+        </div>
+      </section>
+
+      {settingsOpen&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setSettingsOpen(false);}}><section className="settings-modal"><div className="settings-head"><div><span className="section-label">PREFERENCES</span><h2>Settings</h2></div><button className="icon-button" onClick={()=>setSettingsOpen(false)}><X size={18}/></button></div><div className="settings-section"><h3>Appearance</h3><div className="setting-row"><div><strong>Theme</strong><small>Choose your workspace appearance.</small></div><button className="setting-action" onClick={()=>setTheme(t=>t==="dark"?"light":"dark")}>{theme==="dark"?"Dark":"Light"}</button></div></div><div className="settings-section"><h3>AI provider</h3><div className="setting-row"><div><strong>NVIDIA Nemotron</strong><small>{apiConfigured===null?"Checking configuration…":apiConfigured?"API key detected on server":"API key not configured"}</small></div><span className={`status-pill ${apiConfigured?"ready":"not-ready"}`}>{apiConfigured?"Connected":"Setup needed"}</span></div><p className="settings-help">Add NVIDIA_API_KEY to your local .env.local file. The key stays on the server and is never stored in your browser.</p></div><div className="settings-section"><h3>Your data</h3><div className="setting-row"><div><strong>Export conversations</strong><small>Download a versioned JSON backup.</small></div><button className="setting-action" onClick={exportData}>Export</button></div><div className="setting-row"><div><strong>Import conversations</strong><small>Restore a KOPPUGPT JSON backup.</small></div><label className="setting-action file-label">Import<input type="file" accept="application/json" onChange={e=>importData(e.target.files?.[0])}/></label></div><p className="settings-help">Conversations are stored in this browser using IndexedDB. Clearing browser data can permanently remove them. Local browser storage is not encryption.</p></div><div className="settings-section danger-section"><h3>Danger zone</h3><button className="danger-button" onClick={async()=>{if(window.confirm("Delete all local conversations and folders? This cannot be undone.")){for(const c of conversations)await deleteConversation(c.id);for(const f of folders)await deleteFolder(f.id);await refresh();setActiveId(null);setSettingsOpen(false);}}}><Trash2 size={14}/> Clear all local data</button></div><div className="settings-footer">KOPPUGPT · Version 1.0.0 · Think beyond answers.</div></section></div>}
+    </main>
+  );
+}
