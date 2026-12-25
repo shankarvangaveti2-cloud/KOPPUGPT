@@ -3,10 +3,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
-  ArrowUp, Check, ChevronDown, ChevronLeft, Copy,
-  FolderPlus, Menu, MessageSquarePlus, MoreHorizontal,
-  Pencil, Plus, RotateCw, Search, Settings2, Square, Trash2, X, Zap
+  ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, Compass, Copy,
+  FolderPlus, Hammer, Menu, MessageSquarePlus, Moon, MoreHorizontal,
+  Pencil, Plus, RotateCw, Search, Settings2, Sparkles, Square, Sun,
+  Trash2, X, Zap
 } from "lucide-react";
+import PlasmaCore from "@/components/PlasmaCore";
+import type { PlasmaCoreState } from "@/components/PlasmaCore";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Conversation, Message, Folder } from "@/types/chat";
@@ -360,6 +363,8 @@ export default function Home() {
   // is still streaming in the background.
   const busy = activeId !== null && streamingIds.has(activeId);
   const [notice, setNotice] = useState("");
+  // Composer focus drives the Plasma Core "listening" state.
+  const [inputFocused, setInputFocused] = useState(false);
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   // Message whose full model ID is currently revealed, if any.
@@ -402,6 +407,32 @@ export default function Home() {
   const persistQueueRef = useRef(new Map<string, Promise<unknown>>());
 
   const active = conversations.find(c => c.id === activeId) || null;
+
+  // Plasma Core state, derived only from real events (never faked):
+  // error notice/last failed response -> error; in-flight request with
+  // no visible content yet -> thinking; content streaming -> generating;
+  // composer focused -> listening; otherwise idle.
+  const lastAssistant = active
+    ? [...active.messages].reverse().find(m => m.role === "assistant")
+    : undefined;
+  const coreState: PlasmaCoreState =
+    notice || lastAssistant?.status === "error"
+      ? "error"
+      : busy
+        ? lastAssistant?.content
+          ? "generating"
+          : "thinking"
+        : inputFocused
+          ? "listening"
+          : "idle";
+
+  const greeting = useMemo(() => {
+    const h = new Date().getHours();
+    if (h < 5) return "Burning the midnight oil";
+    if (h < 12) return "Good morning";
+    if (h < 17) return "Good afternoon";
+    return "Good evening";
+  }, []);
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -1514,6 +1545,12 @@ export default function Home() {
             <span className="crumb-current">
               {active ? active.title : "New conversation"}
             </span>
+
+            {active && (
+              <span className="topbar-core" aria-hidden="true">
+                <PlasmaCore state={coreState} variant="mini" theme={theme} />
+              </span>
+            )}
           </div>
 
           <div className="top-right">
@@ -1548,9 +1585,7 @@ export default function Home() {
               }
               aria-label="Toggle theme"
             >
-              <span className="theme-symbol">
-                {theme === "dark" ? "☼" : "◐"}
-              </span>
+              {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
             </button>
           </div>
         </header>
@@ -1569,41 +1604,64 @@ export default function Home() {
           {!active ? (
             <div className="welcome-wrap">
 
-              <div className="eyebrow">
+              <div className="eyebrow hero-in">
                 <span className="eyebrow-line" />
-                A CLEARER WAY TO THINK
+                <span suppressHydrationWarning>{greeting} · ShankarGPT</span>
                 <span className="eyebrow-line" />
               </div>
 
-              <div className="welcome-symbol">
-                <div className="symbol-core">S</div>
-                <span className="orbit orbit-one" />
-                <span className="orbit orbit-two" />
+              <div
+                className="welcome-symbol hero-in"
+                style={{ animationDelay: "90ms" }}
+              >
+                <PlasmaCore state={coreState} variant="hero" theme={theme} />
               </div>
 
-              <h1>
-                What can we <em>explore</em>
-                <br />
-                today?
+              <h1 className="hero-in" style={{ animationDelay: "180ms" }}>
+                Think beyond{" "}
+                <em className="headline-accent">answers.</em>
               </h1>
 
-              <p className="welcome-sub">
-                Your ideas, questions and challenges start here.
+              <p
+                className="welcome-sub hero-in"
+                style={{ animationDelay: "260ms" }}
+              >
+                Explore ideas. Solve problems. Create what comes next.
               </p>
 
-              <div className="suggestion-grid">
+              <div className="suggestion-grid hero-in" style={{ animationDelay: "340ms" }}>
                 {[
-                  ["Build", "Help me build something from scratch.", "⌘"],
-                  ["Understand", "Explain a difficult concept simply.", "◇"],
-                  ["Debug", "Help me find and fix a bug in my code.", "{}"],
-                  ["Explore", "Research a topic and map the key ideas.", "↗"]
-                ].map(([title, prompt, icon]) => (
+                  {
+                    title: "Learn something",
+                    prompt:
+                      "Teach me something fascinating in a simple, memorable way.",
+                    Icon: BookOpen,
+                  },
+                  {
+                    title: "Build something",
+                    prompt: "Help me build something from scratch, step by step.",
+                    Icon: Hammer,
+                  },
+                  {
+                    title: "Explore ideas",
+                    prompt: "Research a topic and map out the key ideas.",
+                    Icon: Compass,
+                  },
+                  {
+                    title: "Create something",
+                    prompt:
+                      "Help me create something original — a story, a plan, or a piece of writing.",
+                    Icon: Sparkles,
+                  },
+                ].map(({ title, prompt, Icon }) => (
                   <button
                     className="suggestion"
                     key={title}
                     onClick={() => send(prompt)}
                   >
-                    <span className="suggestion-icon">{icon}</span>
+                    <span className="suggestion-icon">
+                      <Icon size={16} />
+                    </span>
                     <span>
                       <strong>{title}</strong>
                       <small>{prompt}</small>
@@ -1613,7 +1671,7 @@ export default function Home() {
                 ))}
               </div>
 
-              <div className="welcome-foot">
+              <div className="welcome-foot hero-in" style={{ animationDelay: "420ms" }}>
                 <span>
                   <Zap size={13} /> Powered by NVIDIA
                 </span>
@@ -1656,6 +1714,8 @@ export default function Home() {
             <textarea
               ref={textareaRef}
               value={input}
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
               onChange={e => {
                 setInput(e.target.value);
                 e.target.style.height = "auto";
