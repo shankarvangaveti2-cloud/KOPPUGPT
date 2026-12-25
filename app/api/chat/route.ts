@@ -7,13 +7,24 @@ import { chatRequestSchema } from "@/lib/security/validation";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// Public category names mapped to NVIDIA model IDs.
-// Model IDs are kept on the server.
+// KOPPUGPT model categories mapped to NVIDIA model IDs.
 const AVAILABLE_MODELS = {
-  reasoning: "YOUR_KIMI_MODEL_ID",
-  coding: "z-ai/glm-5.3-flash",
-  general: "YOUR_QWEN_MODEL_ID",
-  fast: "YOUR_NEMOTRON_MODEL_ID",
+  reasoning: {
+    name: "Shankar Reasoning",
+    id: "moonshotai/kimi-k3.1-pro",
+  },
+  coding: {
+    name: "Shankar Coding",
+    id: "z-ai/glm-5.3-flash",
+  },
+  general: {
+    name: "Shankar General",
+    id: "qwen/qwen4-35b-a3b",
+  },
+  fast: {
+    name: "Shankar Fast",
+    id: "nvidia/nemotron-3.5-lightning-30b-a3b",
+  },
 } as const;
 
 type ModelCategory = keyof typeof AVAILABLE_MODELS;
@@ -68,20 +79,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Default to Shankar General for new users and older clients.
+  // Shankar General is the default model.
   const category: ModelCategory = isModelCategory(body.model)
     ? body.model
     : "general";
 
   const selectedModel = AVAILABLE_MODELS[category];
-
-  // Prevent placeholder IDs from accidentally being used.
-  if (selectedModel.startsWith("YOUR_")) {
-    return Response.json(
-      { error: `The ${category} model has not been configured yet.` },
-      { status: 503 }
-    );
-  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 90_000);
@@ -97,7 +100,7 @@ export async function POST(request: NextRequest) {
           Accept: "text/event-stream",
         },
         body: JSON.stringify({
-          model: selectedModel,
+          model: selectedModel.id,
           messages: [
             { role: "system", content: SYSTEM_PROMPT },
             ...parsed.data.messages,
@@ -122,8 +125,7 @@ export async function POST(request: NextRequest) {
       } else if (upstream.status === 429) {
         message = "NVIDIA rate limit reached. Wait a moment and try again.";
       } else if (upstream.status === 404) {
-        message =
-          "The selected NVIDIA model or endpoint is unavailable.";
+        message = `The ${selectedModel.name} model endpoint is unavailable.`;
       }
 
       console.error(
