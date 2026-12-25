@@ -50,7 +50,9 @@ function logChatTiming(fields: Record<string, unknown>) {
 // - Streaming: once bytes flow, silence means a stalled stream; the
 //   idle budget (120s, re-armed per chunk) applies.
 // - Overall: hard cap regardless of activity, aligned with the
-//   platform maxDuration above (300s).
+//   platform maxDuration above (300s). One overall deadline spans ALL
+//   attempts of a request (including an Auto fallback): a fallback
+//   never extends it.
 // All three can be overridden per-deployment (and in tests) via
 // environment; invalid/non-positive values fall back to defaults.
 function timeoutFromEnv(name: string, fallback: number): number {
@@ -72,6 +74,25 @@ const UPSTREAM_OVERALL_TIMEOUT_MS = timeoutFromEnv(
   "KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
   300_000
 );
+
+// Auto-mode first-visible-content budget override (ms). When set, it
+// replaces the per-model budget (ModelConfig.firstContentBudgetMs -
+// currently only GLM-5.3-Flash, whose production first content took
+// ~112s). Unset/invalid = per-model budgets only. Manual mode never
+// uses a first-content budget: an explicit model choice keeps the
+// generous phased timeouts above.
+const AUTO_FIRST_CONTENT_TIMEOUT_MS = (() => {
+  const parsed = Number(process.env.KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.floor(parsed)
+    : undefined;
+})();
+
+// Hard cap on bytes buffered while waiting for first visible content.
+// Reasoning-only streams can be long; 512KB bounds pre-content memory
+// per request. Exceeding it before visible content is treated like a
+// first-content budget exhaustion (Manual mode commits and streams).
+const PRE_CONTENT_MAX_BYTES = 512 * 1024;
 
 type BodyReadResult =
   | { ok: true; text: string }
@@ -120,6 +141,7 @@ async function readBodyWithLimit(
 
 export async function POST(request: NextRequest) {
   const receivedAt = Date.now();
+  const overallDeadlineAt = receivedAt + UPSTREAM_OVERALL_TIMEOUT_MS;
 
   // Per-IP rate limiting first, so abusive traffic is shed before any
   // body parsing or upstream work. Redis-backed (shared across
@@ -200,12 +222,11 @@ export async function POST(request: NextRequest) {
   // Resolve the requested mode on the server. The client sends a mode
   // ("auto" or an allowlisted category); the actual NVIDIA model ID is
   // resolved here from lib/ai/models.ts. "auto" is routed
-  // deterministically (lib/ai/models.ts (Auto routing section)); a manual category is always
-  // honoured exactly. An unknown/missing mode or a client-supplied raw
-  // model ID is rejected outright: never silently fall back to a
-  // different model than the one requested (the single controlled
-  // Auto-mode fallback below is the only exception, and it is
-  // disclosed in headers, logs, and attribution).
+  // deterministically; a manual category is always honoured exactly.
+  // An unknown/missing mode or a client-supplied raw model ID is
+  // rejected outright. The single controlled Auto fallback below is
+  // the only exception to "exactly the resolved model", and it is
+  // disclosed in headers, logs, and attribution.
   const resolved = resolveRequestedMode(body.model, parsed.data.messages);
   if (!resolved) {
     return Response.json(
@@ -218,13 +239,16 @@ export async function POST(request: NextRequest) {
   const autoRouted = resolved.autoRouted;
   const routeReason = resolved.routeReason;
   // `selectedModel`/`category` are mutable: the one controlled Auto
-  // fallback (below) may switch them exactly once, before any content
-  // has streamed. In manual mode they never change.
+  // fallback (below) may switch them exactly once, strictly before
+  // any visible content has been returned to the client. In manual
+  // mode they never change.
   let selectedModel: ResolvedModel = resolved.model;
   let category = resolved.category;
   let fallbackUsed = false;
   let fallbackFromModelId: string | undefined;
   const attemptedModelIds: string[] = [];
+  // First-content budget applied to the current attempt (Auto only).
+  let attemptFirstContentBudgetMs: number | null = null;
 
   const attribution = (): AttributionContext => ({
     requestedMode,
@@ -246,14 +270,21 @@ export async function POST(request: NextRequest) {
   let controller = new AbortController();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let overallTimer: ReturnType<typeof setTimeout> | undefined;
+  let firstContentTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   let clientCancelled = false;
   // Which wait a timeout fired in, for logs/diagnosis:
-  // "awaiting_response" (no headers yet) or "streaming".
+  // "awaiting_response" (no headers yet), "awaiting_first_content"
+  // (Auto budget, pre-content), or "streaming".
   let upstreamPhase: "awaiting_response" | "streaming" =
     "awaiting_response";
   let timeoutPhase: string | undefined;
-  let timeoutKind: "headers" | "idle" | "overall" | undefined;
+  let timeoutKind:
+    | "headers"
+    | "idle"
+    | "overall"
+    | "first_content"
+    | undefined;
 
   // Client disconnect before/during the upstream fetch (Stop button,
   // navigation, tab close): abort whichever attempt is in flight so no
@@ -272,17 +303,20 @@ export async function POST(request: NextRequest) {
     // below still handles mid-stream disconnects.
   }
 
+  const clearFirstContentTimer = () => {
+    if (firstContentTimer) clearTimeout(firstContentTimer);
+    firstContentTimer = undefined;
+  };
+
   const clearTimers = () => {
     if (idleTimer) clearTimeout(idleTimer);
     if (overallTimer) clearTimeout(overallTimer);
     idleTimer = undefined;
     overallTimer = undefined;
+    clearFirstContentTimer();
   };
 
-  const armPhaseTimer = (
-    ms: number,
-    kind: "headers" | "idle"
-  ) => {
+  const armPhaseTimer = (ms: number, kind: "headers" | "idle") => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       timedOut = true;
@@ -291,6 +325,17 @@ export async function POST(request: NextRequest) {
       controller.abort();
     }, ms);
     idleTimer.unref?.();
+  };
+
+  const armFirstContentTimer = (ms: number) => {
+    clearFirstContentTimer();
+    firstContentTimer = setTimeout(() => {
+      timedOut = true;
+      timeoutPhase = "awaiting_first_content";
+      timeoutKind = "first_content";
+      controller.abort();
+    }, ms);
+    firstContentTimer.unref?.();
   };
 
   overallTimer = setTimeout(() => {
@@ -320,6 +365,9 @@ export async function POST(request: NextRequest) {
       fallbackUsed,
       ...(fallbackFromModelId ? { fallbackFromModelId } : {}),
       attemptedModelIds: [...attemptedModelIds],
+      ...(attemptFirstContentBudgetMs !== null
+        ? { autoFirstContentBudgetMs: attemptFirstContentBudgetMs }
+        : {}),
       // modelId is retained for compatibility; resolvedModelId is the
       // explicit name for the backend-resolved model (reportedModelId
       // in streamTimingFields is the NVIDIA-reported one).
@@ -333,9 +381,13 @@ export async function POST(request: NextRequest) {
   };
 
   // The single controlled Auto fallback. Eligibility is enforced by
-  // the caller (see the attempt loop): Auto mode only, once only,
-  // retryable failure, and strictly before any content streamed.
-  // Manual mode never falls back.
+  // the callers: Auto mode only, once only, strictly before any
+  // visible content has been returned to the client, and never for
+  // auth failures, invalid requests, client cancellation, overall
+  // deadline expiry, or upstream 429 (an account-wide rate limit is
+  // not evidence that another model will succeed, and re-issuing
+  // would just burn another provider request). Manual mode never
+  // falls back.
   const activateFallback = () => {
     fallbackUsed = true;
     fallbackFromModelId = selectedModel.id;
@@ -351,14 +403,156 @@ export async function POST(request: NextRequest) {
         `model after ${fallbackFromModelId} failed before responding.`
       : "";
 
+  // --- SSE tap (shared by the pre-content pull and the stream) -----
+  // Observation-only: bytes are proxied to the client unchanged,
+  // while frames are peeked at to detect the first *visible* content
+  // (delta.content) and to measure/count output. Reasoning deltas
+  // are activity, but never visible content and never sufficient to
+  // commit to an attempt.
+  let tapDecoder = new TextDecoder();
+  let tapBuffer = "";
+  let firstChunkMs: number | undefined;
+  let firstContentMs: number | undefined;
+  let outputContentChars = 0;
+  let outputContentChunks = 0;
+  let reasoningChunks = 0;
+  let completionTokens: number | undefined;
+  let promptTokens: number | undefined;
+  // Model actually reported by NVIDIA in stream metadata (distinct
+  // from the backend-resolved modelId logged for every request).
+  let reportedModelId: string | undefined;
+
+  const resetTap = () => {
+    tapDecoder = new TextDecoder();
+    tapBuffer = "";
+    firstChunkMs = undefined;
+    firstContentMs = undefined;
+    outputContentChars = 0;
+    outputContentChunks = 0;
+    reasoningChunks = 0;
+    completionTokens = undefined;
+    promptTokens = undefined;
+    reportedModelId = undefined;
+  };
+
+  const tapText = (text: string) => {
+    tapBuffer += text;
+    const lines = tapBuffer.split(/\r?\n/);
+    tapBuffer = lines.pop() ?? "";
+
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+
+      try {
+        const event = JSON.parse(data);
+        const delta = event?.choices?.[0]?.delta;
+        const content =
+          typeof delta?.content === "string" ? delta.content : "";
+
+        if (content) {
+          outputContentChunks += 1;
+          outputContentChars += content.length;
+          if (firstContentMs === undefined) {
+            firstContentMs = Date.now() - receivedAt;
+          }
+        }
+        if (
+          typeof delta?.reasoning_content === "string" &&
+          delta.reasoning_content
+        ) {
+          reasoningChunks += 1;
+        }
+        if (typeof event?.usage?.completion_tokens === "number") {
+          completionTokens = event.usage.completion_tokens;
+        }
+        if (typeof event?.usage?.prompt_tokens === "number") {
+          promptTokens = event.usage.prompt_tokens;
+        }
+        if (typeof event?.model === "string" && event.model.trim()) {
+          reportedModelId = event.model.trim();
+        }
+      } catch {
+        // Malformed frame: proxied untouched, simply not measured.
+      }
+    }
+  };
+
+  type PullOutcome =
+    | { kind: "visible"; buffered: Uint8Array[]; ended: boolean }
+    | { kind: "ended_no_visible"; buffered: Uint8Array[]; ended: true }
+    | { kind: "buffer_cap"; buffered: Uint8Array[]; ended: false }
+    | {
+        kind: "error";
+        buffered: Uint8Array[];
+        ended: false;
+        error: unknown;
+        retryable: boolean;
+      };
+
+  // Read upstream chunks (preserving exact bytes/order) until the
+  // first visible content, stream end, buffer cap, or failure. The
+  // caller decides: commit (forward buffered bytes, then stream), or
+  // in Auto discard + one fallback. Nothing reaches the client here.
+  async function pullPreContent(
+    reader: ReadableStreamDefaultReader<Uint8Array>
+  ): Promise<PullOutcome> {
+    const buffered: Uint8Array[] = [];
+    let bufferedBytes = 0;
+    armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS, "idle");
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          tapText(tapDecoder.decode());
+          if (outputContentChunks > 0) {
+            return { kind: "visible", buffered, ended: true };
+          }
+          return { kind: "ended_no_visible", buffered, ended: true };
+        }
+        if (firstChunkMs === undefined) {
+          firstChunkMs = Date.now() - receivedAt;
+        }
+        buffered.push(value);
+        bufferedBytes += value.byteLength;
+        tapText(tapDecoder.decode(value, { stream: true }));
+        if (outputContentChunks > 0) {
+          return { kind: "visible", buffered, ended: false };
+        }
+        if (bufferedBytes > PRE_CONTENT_MAX_BYTES) {
+          return { kind: "buffer_cap", buffered, ended: false };
+        }
+        armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS, "idle");
+      }
+    } catch (error) {
+      return {
+        kind: "error",
+        buffered,
+        ended: false,
+        error,
+        // Overall-deadline and client-cancel aborts are never retried;
+        // headers/idle/first-content timeouts and connect failures
+        // before visible content are.
+        retryable: !clientCancelled && timeoutKind !== "overall",
+      };
+    }
+  }
+
   try {
     let upstream: Response | undefined;
     let upstreamResponseMs = 0;
+    let activeReader:
+      | ReadableStreamDefaultReader<Uint8Array>
+      | undefined;
+    let commitBuffered: Uint8Array[] = [];
+    let commitEnded = false;
 
-    // Upstream attempt loop: at most two iterations (primary + the one
-    // controlled Auto fallback). The fallback can only trigger here,
-    // while awaiting response headers - once a stream has started and
-    // been returned to the client, no retry is possible or attempted.
+    // Upstream attempt loop: at most two iterations (primary + the
+    // one controlled Auto fallback). Fallback can only trigger
+    // before first visible content has been committed to the client:
+    // awaiting headers, HTTP error before streaming, or the
+    // pre-content pull failing/timing out/ending without content.
     for (;;) {
       attemptedModelIds.push(selectedModel.id);
       upstreamPhase = "awaiting_response";
@@ -368,6 +562,25 @@ export async function POST(request: NextRequest) {
       controller = new AbortController();
       if (clientCancelled) controller.abort();
       armPhaseTimer(UPSTREAM_HEADERS_TIMEOUT_MS, "headers");
+
+      // Auto first-content budget for this attempt (env override wins
+      // over the per-model budget; models without one - notably
+      // difficult reasoning models - get no aggressive deadline).
+      attemptFirstContentBudgetMs =
+        requestedMode === "auto"
+          ? (AUTO_FIRST_CONTENT_TIMEOUT_MS ??
+            selectedModel.firstContentBudgetMs ??
+            null)
+          : null;
+      if (attemptFirstContentBudgetMs !== null) {
+        const remainingOverall = Math.max(
+          0,
+          overallDeadlineAt - Date.now()
+        );
+        armFirstContentTimer(
+          Math.min(attemptFirstContentBudgetMs, remainingOverall)
+        );
+      }
 
       const fetchStartedAt = Date.now();
       let fetchError: unknown;
@@ -416,13 +629,17 @@ export async function POST(request: NextRequest) {
       }
 
       if (fetchError) {
-        // Retryable pre-content failures: connection errors and a
-        // headers-phase timeout (provider queueing/cold start). An
-        // overall-timeout or client-cancel abort is never retried.
+        clearFirstContentTimer();
+        // Retryable pre-content failures: connection errors and
+        // headers/first-content timeouts. Overall-timeout and
+        // client-cancel aborts are never retried.
         const isAbort =
           fetchError instanceof Error && fetchError.name === "AbortError";
         const retryable =
-          !clientCancelled && (!isAbort || timeoutKind === "headers");
+          !clientCancelled &&
+          (!isAbort ||
+            timeoutKind === "headers" ||
+            timeoutKind === "first_content");
         if (canFallback(retryable)) {
           console.error(
             "NVIDIA upstream failed before response (attempting Auto fallback):",
@@ -439,13 +656,14 @@ export async function POST(request: NextRequest) {
       upstreamPhase = "streaming";
 
       if (!upstream!.ok) {
+        clearFirstContentTimer();
         const status = upstream!.status;
-        // Temporary provider failures (model unavailable 404, rate
-        // limit 429, server 5xx) are eligible for the one Auto
-        // fallback. Auth failures (401/403) and other 4xx are not:
-        // retrying them against another model would mask a server
-        // configuration problem.
-        const retryable = status === 404 || status === 429 || status >= 500;
+        // Eligible for the one Auto fallback: model unavailable (404)
+        // and provider 5xx. NOT eligible: 401/403 (masking a server
+        // config problem), other 4xx (invalid request), and 429
+        // (account-wide limit - another model request proves nothing
+        // and burns provider quota; the client gets a clear 429).
+        const retryable = status === 404 || status >= 500;
         if (canFallback(retryable)) {
           console.error(
             "NVIDIA upstream error before content (attempting Auto fallback):",
@@ -501,6 +719,7 @@ export async function POST(request: NextRequest) {
       }
 
       if (!upstream!.body) {
+        clearFirstContentTimer();
         if (canFallback(true)) {
           console.error(
             "NVIDIA returned an empty stream before content (attempting Auto fallback):",
@@ -526,69 +745,108 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      break;
-    }
+      // Pre-content pull: buffer until first visible content (or a
+      // failure/end). Reasoning-only bytes do NOT commit the attempt.
+      activeReader = upstream!.body.getReader();
+      const pull = await pullPreContent(activeReader);
+      clearFirstContentTimer();
 
-    // Observation-only SSE tap: bytes are proxied to the client
-    // unchanged, while frames are peeked at to measure first chunk /
-    // first content token and to count output. Reasoning deltas are
-    // counted separately - they are activity, but not visible content.
-    const tapDecoder = new TextDecoder();
-    let tapBuffer = "";
-    let firstChunkMs: number | undefined;
-    let firstContentMs: number | undefined;
-    let outputContentChars = 0;
-    let outputContentChunks = 0;
-    let reasoningChunks = 0;
-    let completionTokens: number | undefined;
-    let promptTokens: number | undefined;
-    // Model actually reported by NVIDIA in stream metadata (distinct
-    // from the backend-resolved modelId logged for every request).
-    let reportedModelId: string | undefined;
-
-    const tapText = (text: string) => {
-      tapBuffer += text;
-      const lines = tapBuffer.split(/\r?\n/);
-      tapBuffer = lines.pop() ?? "";
-
-      for (const line of lines) {
-        if (!line.startsWith("data:")) continue;
-        const data = line.slice(5).trim();
-        if (!data || data === "[DONE]") continue;
-
-        try {
-          const event = JSON.parse(data);
-          const delta = event?.choices?.[0]?.delta;
-          const content =
-            typeof delta?.content === "string" ? delta.content : "";
-
-          if (content) {
-            outputContentChunks += 1;
-            outputContentChars += content.length;
-            if (firstContentMs === undefined) {
-              firstContentMs = Date.now() - receivedAt;
-            }
-          }
-          if (
-            typeof delta?.reasoning_content === "string" &&
-            delta.reasoning_content
-          ) {
-            reasoningChunks += 1;
-          }
-          if (typeof event?.usage?.completion_tokens === "number") {
-            completionTokens = event.usage.completion_tokens;
-          }
-          if (typeof event?.usage?.prompt_tokens === "number") {
-            promptTokens = event.usage.prompt_tokens;
-          }
-          if (typeof event?.model === "string" && event.model.trim()) {
-            reportedModelId = event.model.trim();
-          }
-        } catch {
-          // Malformed frame: proxied untouched, simply not measured.
-        }
+      if (pull.kind === "visible") {
+        commitBuffered = pull.buffered;
+        commitEnded = pull.ended;
+        break;
       }
-    };
+
+      if (pull.kind === "ended_no_visible") {
+        if (canFallback(true)) {
+          console.error(
+            "NVIDIA stream ended before visible content (attempting Auto fallback):",
+            selectedModel.id
+          );
+          controller.abort();
+          resetTap();
+          activateFallback();
+          continue;
+        }
+        // Manual (or fallback already used): commit whatever arrived
+        // (empty or reasoning-only stream passes through as before).
+        commitBuffered = pull.buffered;
+        commitEnded = true;
+        break;
+      }
+
+      if (pull.kind === "buffer_cap") {
+        if (canFallback(true)) {
+          console.error(
+            "Pre-content buffer cap exceeded before visible content (attempting Auto fallback):",
+            selectedModel.id
+          );
+          controller.abort();
+          resetTap();
+          activateFallback();
+          continue;
+        }
+        commitBuffered = pull.buffered;
+        commitEnded = false;
+        break;
+      }
+
+      // pull.kind === "error"
+      if (canFallback(pull.retryable)) {
+        console.error(
+          "NVIDIA stream failed before visible content (attempting Auto fallback):",
+          selectedModel.id,
+          timedOut ? `timeout:${timeoutKind}` : "stream_error"
+        );
+        resetTap();
+        activateFallback();
+        continue;
+      }
+
+      if (clientCancelled) {
+        throw pull.error;
+      }
+
+      clearTimers();
+      if (timedOut) {
+        logTiming("timeout", {
+          upstreamStatus: upstream!.status,
+          upstreamResponseMs,
+          timeoutPhase,
+          timeoutKind,
+          errorName:
+            pull.error instanceof Error
+              ? pull.error.name
+              : "unknown_error",
+        });
+        return Response.json(
+          {
+            error:
+              `The ${selectedModel.displayName} ` +
+              `(${selectedModel.id}) request timed out. Please try again.` +
+              fallbackDisclosure(),
+            ...attributionJson(selectedModel, attribution()),
+          },
+          { status: 504, headers: headersNow() }
+        );
+      }
+
+      logTiming("upstream_error", {
+        upstreamStatus: upstream!.status,
+        upstreamResponseMs,
+        errorName:
+          pull.error instanceof Error ? pull.error.name : "unknown_error",
+      });
+      return Response.json(
+        {
+          error:
+            "The NVIDIA stream failed before producing an answer. Please try again." +
+            fallbackDisclosure(),
+          ...attributionJson(selectedModel, attribution()),
+        },
+        { status: 502, headers: headersNow() }
+      );
+    }
 
     const streamTimingFields = () => ({
       upstreamStatus: upstream!.status,
@@ -604,9 +862,27 @@ export async function POST(request: NextRequest) {
       ...(timeoutPhase !== undefined ? { timeoutPhase } : {}),
     });
 
+    const reader = activeReader!;
     const stream = new ReadableStream({
       async start(destination) {
-        const reader = upstream!.body!.getReader();
+        // Forward the exact buffered bytes first (order preserved),
+        // then continue streaming the same upstream reader.
+        for (const chunk of commitBuffered) {
+          destination.enqueue(chunk);
+        }
+
+        if (commitEnded) {
+          logTiming("success", streamTimingFields());
+          destination.close();
+          clearTimers();
+          try {
+            reader.releaseLock();
+          } catch {
+            // Reader already released by the pull loop's completion.
+          }
+          return;
+        }
+
         armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS, "idle");
 
         try {

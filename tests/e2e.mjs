@@ -76,6 +76,45 @@ const mock = http.createServer((req, res) => {
       return;
     }
 
+    if (text.includes("REASONINGONLY") && json.model === "z-ai/glm-5.3-flash") {
+      // Reasoning deltas forever (2s), never visible content.
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const tick = () =>
+        res.write(`data: ${JSON.stringify({ model: json.model, choices: [{ delta: { reasoning_content: "thinking " } }] })}\n\n`);
+      tick();
+      const iv = setInterval(tick, 100);
+      const stop = setTimeout(() => {
+        clearInterval(iv);
+        try { res.write("data: [DONE]\n\n"); res.end(); } catch {}
+      }, 2_000);
+      res.on("close", () => {
+        clearInterval(iv); clearTimeout(stop);
+        if (!res.writableFinished) upstreamAborts += 1;
+      });
+      return;
+    }
+
+    if (text.includes("REASONINGALL")) {
+      // Every model streams reasoning only for 4s (overall-deadline test).
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const tick = () =>
+        res.write(`data: ${JSON.stringify({ model: json.model, choices: [{ delta: { reasoning_content: "thinking " } }] })}\n\n`);
+      tick();
+      const iv = setInterval(tick, 100);
+      const stop = setTimeout(() => {
+        clearInterval(iv);
+        try { res.write("data: [DONE]\n\n"); res.end(); } catch {}
+      }, 4_000);
+      res.on("close", () => { clearInterval(iv); clearTimeout(stop); });
+      return;
+    }
+
+    if (text.includes("EMPTYGLM") && json.model === "z-ai/glm-5.3-flash") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end();
+      return;
+    }
+
     if (text.includes("DELAYEDHEADERS") && json.model === "z-ai/glm-5.3-flash") {
       // Simulate provider queueing: no response headers for 4s.
       setTimeout(() => {
@@ -407,6 +446,43 @@ try {
         `calls=${receivedModels.length - callsBefore} streamError=${streamError}`
       );
     }
+  }
+
+  // 1g) Auto: 429 is NOT fallback-eligible (account-wide limit), and an
+  // empty stream before visible content IS (one disclosed retry).
+  {
+    const callsBefore429 = receivedModels.length;
+    const res429 = await postChat(base, {
+      messages: [
+        { role: "user", content: "ERR429 fix this bug in my code function" },
+      ],
+      model: "auto",
+    });
+    await res429.text();
+    check(
+      "auto: upstream 429 -> no fallback attempt",
+      res429.status === 429 &&
+        receivedModels.length === callsBefore429 + 1 &&
+        res429.headers.get("x-koppugpt-fallback-used") === null
+    );
+
+    const callsBeforeEmpty = receivedModels.length;
+    const resEmpty = await postChat(base, {
+      messages: [
+        { role: "user", content: "EMPTYGLM fix this bug in my code function" },
+      ],
+      model: "auto",
+    });
+    const emptyBody = await resEmpty.text();
+    check(
+      "auto: empty stream before content -> fallback succeeds",
+      resEmpty.status === 200 &&
+        resEmpty.headers.get("x-koppugpt-fallback-used") === "true" &&
+        resEmpty.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        emptyBody.includes("from qwen/qwen4-35b-a3b") &&
+        JSON.stringify(receivedModels.slice(callsBeforeEmpty)) ===
+          JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"])
+    );
   }
 
   // 2) Timing logs exist, carry first-content timing, never the prompt.
@@ -783,6 +859,127 @@ try {
         res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
         body.includes("Mock reply"),
       `status=${res.status} elapsed=${elapsed}ms`
+    );
+    await stopApp();
+  }
+  // Phase F: Auto first-visible-content budget. REASONINGONLY streams
+  // reasoning deltas but no visible content on GLM; with a 600ms
+  // Auto budget the attempt must abort and fall back to General.
+  // Manual mode in the same env must NOT apply the budget or fall back.
+  {
+    const fcBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+      KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS: "600",
+    });
+
+    const callsF = receivedModels.length;
+    const startedF = Date.now();
+    const resF = await postChat(fcBase, {
+      messages: [
+        { role: "user", content: "REASONINGONLY fix this bug in my code function" },
+      ],
+      model: "auto",
+    });
+    const bodyF = await resF.text();
+    const elapsedF = Date.now() - startedF;
+    check(
+      "auto: reasoning-only stream + first-content budget -> fallback",
+      resF.status === 200 &&
+        elapsedF < 2_500 &&
+        resF.headers.get("x-koppugpt-fallback-used") === "true" &&
+        resF.headers.get("x-koppugpt-fallback-from-model-id") ===
+          "z-ai/glm-5.3-flash" &&
+        resF.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        bodyF.includes("Mock reply") &&
+        JSON.stringify(receivedModels.slice(callsF)) ===
+          JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]),
+      `status=${resF.status} elapsed=${elapsedF}ms calls=${JSON.stringify(receivedModels.slice(callsF))}`
+    );
+    await new Promise(r => setTimeout(r, 300));
+    check(
+      "first-content timeout logged with timeoutPhase",
+      appLog.includes('"timeoutPhase":"awaiting_first_content"') ||
+        appLog.includes('"autoFirstContentBudgetMs":600')
+    );
+
+    // Manual: no budget, no fallback; reasoning-only stream passes through.
+    const callsM = receivedModels.length;
+    const resM = await postChat(fcBase, {
+      messages: [
+        { role: "user", content: "REASONINGONLY fix this bug in my code function" },
+      ],
+      model: "coding",
+    });
+    const bodyM = await resM.text();
+    check(
+      "manual: reasoning-only stream passes through, no fallback/budget",
+      resM.status === 200 &&
+        resM.headers.get("x-koppugpt-fallback-used") === null &&
+        receivedModels.length === callsM + 1 &&
+        bodyM.includes("reasoning_content"),
+      `status=${resM.status} calls=${receivedModels.length - callsM}`
+    );
+
+    // Cancellation during pre-content buffering: abort while the
+    // server is still pulling GLM reasoning chunks; no fallback may
+    // be attempted afterwards.
+    const callsC = receivedModels.length;
+    const abortsBefore = upstreamAborts;
+    const ac = new AbortController();
+    const pending = fetch(`${fcBase}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        messages: [
+          { role: "user", content: "REASONINGONLY fix this bug in my code function" },
+        ],
+        model: "auto",
+      }),
+      signal: ac.signal,
+    }).catch(() => undefined);
+    await new Promise(r => setTimeout(r, 250));
+    ac.abort();
+    await pending;
+    await new Promise(r => setTimeout(r, 1_200));
+    check(
+      "cancel during pre-content buffering -> upstream aborted, no fallback",
+      upstreamAborts > abortsBefore &&
+        JSON.stringify(receivedModels.slice(callsC)) ===
+          JSON.stringify(["z-ai/glm-5.3-flash"]),
+      `calls=${JSON.stringify(receivedModels.slice(callsC))} upstreamAbortsDelta=${upstreamAborts - abortsBefore}`
+    );
+    await stopApp();
+  }
+
+  // Phase G: one overall deadline spans both Auto attempts. Both
+  // models stream reasoning only; first-content budgets (600ms each)
+  // exhaust the single fallback, then 504 - no third attempt and no
+  // deadline extension from the fallback.
+  {
+    const overallBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+      KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS: "600",
+      KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS: "2500",
+    });
+    const callsG = receivedModels.length;
+    const startedG = Date.now();
+    const resG = await postChat(overallBase, {
+      messages: [
+        { role: "user", content: "REASONINGALL fix this bug in my code function" },
+      ],
+      model: "auto",
+    });
+    const bodyG = await resG.json().catch(() => ({}));
+    const elapsedG = Date.now() - startedG;
+    check(
+      "overall deadline spans attempts: 504 after fallback budget, exactly 2 calls",
+      resG.status === 504 &&
+        elapsedG < 2_400 &&
+        bodyG.modelId === "qwen/qwen4-35b-a3b" &&
+        bodyG.fallbackUsed === true &&
+        JSON.stringify(receivedModels.slice(callsG)) ===
+          JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]),
+      `status=${resG.status} elapsed=${elapsedG}ms body=${JSON.stringify(bodyG)}`
     );
     await stopApp();
   }
