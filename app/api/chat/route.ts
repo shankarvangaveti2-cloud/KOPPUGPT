@@ -16,6 +16,11 @@ import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// Streaming generations legitimately run for minutes on slow-starting
+// models; declare the platform allowance explicitly (300s is the
+// Hobby maximum and the Pro default) instead of inheriting whatever
+// plan default applies. Kept in step with the overall timeout below.
+export const maxDuration = 300;
 
 // Timing instrumentation: one structured JSON log line per request
 // (event "koppugpt_chat_timing"). It deliberately contains ONLY
@@ -35,11 +40,17 @@ function logChatTiming(fields: Record<string, unknown>) {
   }
 }
 
-// Abort the upstream request if NVIDIA produces no bytes for this long
-// (covers slow pre-first-token reasoning as well as stalled streams),
-// and cap total upstream time regardless of activity. Both can be
-// overridden per-deployment (and in tests) via environment; invalid or
-// non-positive values fall back to the defaults.
+// Upstream timeouts are PHASED, because the two waits fail differently:
+// - Awaiting response headers: provider queueing / cold start happens
+//   here (production evidence: ~104s to headers on GLM while Qwen on
+//   the identical code path responded in ~2s). This budget is generous
+//   (180s) so a slow-starting endpoint is not killed by us at 120s.
+// - Streaming: once bytes flow, silence means a stalled stream; the
+//   idle budget (120s, re-armed per chunk) applies.
+// - Overall: hard cap regardless of activity, aligned with the
+//   platform maxDuration above (300s).
+// All three can be overridden per-deployment (and in tests) via
+// environment; invalid/non-positive values fall back to defaults.
 function timeoutFromEnv(name: string, fallback: number): number {
   const parsed = Number(process.env[name]);
   return Number.isFinite(parsed) && parsed > 0
@@ -47,13 +58,17 @@ function timeoutFromEnv(name: string, fallback: number): number {
     : fallback;
 }
 
+const UPSTREAM_HEADERS_TIMEOUT_MS = timeoutFromEnv(
+  "KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+  180_000
+);
 const UPSTREAM_IDLE_TIMEOUT_MS = timeoutFromEnv(
   "KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS",
   120_000
 );
 const UPSTREAM_OVERALL_TIMEOUT_MS = timeoutFromEnv(
   "KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
-  600_000
+  300_000
 );
 
 type BodyReadResult =
@@ -204,6 +219,11 @@ export async function POST(request: NextRequest) {
   let overallTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   let clientCancelled = false;
+  // Which wait a timeout fired in, for logs/diagnosis:
+  // "awaiting_response" (no headers yet) or "streaming".
+  let upstreamPhase: "awaiting_response" | "streaming" =
+    "awaiting_response";
+  let timeoutPhase: string | undefined;
 
   const clearTimers = () => {
     if (idleTimer) clearTimeout(idleTimer);
@@ -212,21 +232,23 @@ export async function POST(request: NextRequest) {
     overallTimer = undefined;
   };
 
-  const armIdleTimer = () => {
+  const armPhaseTimer = (ms: number) => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       timedOut = true;
+      timeoutPhase = upstreamPhase;
       controller.abort();
-    }, UPSTREAM_IDLE_TIMEOUT_MS);
+    }, ms);
     idleTimer.unref?.();
   };
 
   overallTimer = setTimeout(() => {
     timedOut = true;
+    timeoutPhase = upstreamPhase;
     controller.abort();
   }, UPSTREAM_OVERALL_TIMEOUT_MS);
   overallTimer.unref?.();
-  armIdleTimer();
+  armPhaseTimer(UPSTREAM_HEADERS_TIMEOUT_MS);
 
   // Exactly one timing log line per resolved request.
   let timingLogged = false;
@@ -239,7 +261,11 @@ export async function POST(request: NextRequest) {
     logChatTiming({
       outcome,
       category,
+      // modelId is retained for compatibility; resolvedModelId is the
+      // explicit name for the backend-resolved model (reportedModelId
+      // in streamTimingFields is the NVIDIA-reported one).
       modelId: selectedModel.id,
+      resolvedModelId: selectedModel.id,
       inputMessageCount: parsed.data.messages.length,
       inputChars,
       totalMs: Date.now() - receivedAt,
@@ -264,19 +290,32 @@ export async function POST(request: NextRequest) {
             { role: "system", content: SYSTEM_PROMPT },
             ...parsed.data.messages,
           ],
-          // Per-model sampling/reasoning parameters are intentionally
-          // left uniform until the timing logs above provide real
-          // per-model measurements to optimise against (no credentials
-          // were available to benchmark them in development).
           temperature: 0.6,
           max_tokens: selectedModel.maxTokens,
           stream: true,
+          // Per-model generation parameters from lib/ai/models.ts.
+          // Sent explicitly because provider defaults are harmful for
+          // latency here (e.g. GLM reasoning_effort defaults to max,
+          // Nemotron reasoning_budget defaults to 16384).
+          ...(selectedModel.reasoningEffort
+            ? { reasoning_effort: selectedModel.reasoningEffort }
+            : {}),
+          ...(selectedModel.reasoningBudget
+            ? { reasoning_budget: selectedModel.reasoningBudget }
+            : {}),
+          ...(selectedModel.chatTemplateKwargs
+            ? { chat_template_kwargs: selectedModel.chatTemplateKwargs }
+            : {}),
+          ...(selectedModel.includeUsageInStream
+            ? { stream_options: { include_usage: true } }
+            : {}),
         }),
         signal: controller.signal,
         cache: "no-store",
       }
     );
     const upstreamResponseMs = Date.now() - fetchStartedAt;
+    upstreamPhase = "streaming";
 
     if (!upstream.ok) {
       const errorBody = await upstream.text();
@@ -355,6 +394,10 @@ export async function POST(request: NextRequest) {
     let outputContentChunks = 0;
     let reasoningChunks = 0;
     let completionTokens: number | undefined;
+    let promptTokens: number | undefined;
+    // Model actually reported by NVIDIA in stream metadata (distinct
+    // from the backend-resolved modelId logged for every request).
+    let reportedModelId: string | undefined;
 
     const tapText = (text: string) => {
       tapBuffer += text;
@@ -388,6 +431,12 @@ export async function POST(request: NextRequest) {
           if (typeof event?.usage?.completion_tokens === "number") {
             completionTokens = event.usage.completion_tokens;
           }
+          if (typeof event?.usage?.prompt_tokens === "number") {
+            promptTokens = event.usage.prompt_tokens;
+          }
+          if (typeof event?.model === "string" && event.model.trim()) {
+            reportedModelId = event.model.trim();
+          }
         } catch {
           // Malformed frame: proxied untouched, simply not measured.
         }
@@ -403,12 +452,15 @@ export async function POST(request: NextRequest) {
       outputContentChunks,
       reasoningChunks,
       ...(completionTokens !== undefined ? { completionTokens } : {}),
+      ...(promptTokens !== undefined ? { promptTokens } : {}),
+      ...(reportedModelId !== undefined ? { reportedModelId } : {}),
+      ...(timeoutPhase !== undefined ? { timeoutPhase } : {}),
     });
 
     const stream = new ReadableStream({
       async start(destination) {
         const reader = upstream.body!.getReader();
-        armIdleTimer();
+        armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS);
 
         try {
           for (;;) {
@@ -419,7 +471,7 @@ export async function POST(request: NextRequest) {
             if (firstChunkMs === undefined) {
               firstChunkMs = Date.now() - receivedAt;
             }
-            armIdleTimer();
+            armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS);
             tapText(tapDecoder.decode(value, { stream: true }));
             destination.enqueue(value);
           }
@@ -476,6 +528,7 @@ export async function POST(request: NextRequest) {
     if (error instanceof Error && error.name === "AbortError") {
       logTiming("timeout", {
         timedOut,
+        timeoutPhase,
         errorName: error.name,
       });
       return Response.json(

@@ -42,7 +42,9 @@ The UI offers four modes. The client sends only the category; the server resolve
 | Shankar General | `qwen/qwen4-35b-a3b` | Qwen4-35B-A3B | 4096 |
 | Shankar Fast | `nvidia/nemotron-3.5-lightning-30b-a3b` | Nemotron 3.5 Lightning 30B A3B | 2048 |
 
-Output caps are per-category ceilings (reasoning tokens count against them on thinking models); total generation time is additionally bounded by idle/overall upstream timeouts (120s idle / 600s overall by default, overridable via `KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS` / `KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS`) and by the Stop button.
+Output caps are per-category ceilings (reasoning tokens count against them on thinking models); total generation time is additionally bounded by phased upstream timeouts (180s awaiting response headers / 120s idle between chunks / 300s overall by default, overridable via `KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS` / `KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS` / `KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS`) and by the Stop button.
+
+Generation parameters are set explicitly per model in `lib/ai/models.ts` because provider defaults differ: GLM-5.3-Flash defaults to maximum `reasoning_effort` (we request `high`, plus NVIDIA-recommended `clear_thinking`), Kimi defaults to `low` (we request `high` for the Reasoning category and enable `stream_options.include_usage` for token counts), Nemotron's `reasoning_budget` defaults to 16384 (capped at 1024 for the Fast category), and Qwen4 runs its documented `enable_thinking` default unchanged.
 
 There is no environment-variable model setting and no fallback model: if the resolved model is unavailable, the request fails with an error naming that model.
 
@@ -86,6 +88,21 @@ npm run test:e2e  # end-to-end API tests against a local mock upstream (requires
 - Document parsing, image attachments, web search, and speech are not included.
 
 ## Vercel
-Import the Git repository into Vercel and set `NVIDIA_API_KEY` in Project Settings → Environment Variables. For distributed rate limiting, attach an Upstash Redis / Vercel KV store so its REST credentials are provided as environment variables (both `UPSTASH_REDIS_REST_*` and `KV_REST_API_*` names are honoured). Redeploy after changing environment variables.
+Import the Git repository into Vercel and set `NVIDIA_API_KEY` in Project Settings → Environment Variables. Redeploy after changing environment variables.
+
+### Production rate limiting (required for public deployments)
+The in-memory limiter is **per-instance only** (resets on cold starts, differs across serverless instances) and is meant for local development. For production:
+
+1. Create a free Redis database at [upstash.com](https://upstash.com) (or attach an Upstash/Vercel KV store from the Vercel Marketplace to this project).
+2. In the database's **REST API** section, copy the REST URL and REST Token.
+3. Add them to Vercel Project Settings → Environment Variables (Production scope):
+   - `UPSTASH_REDIS_REST_URL` = the REST URL
+   - `UPSTASH_REDIS_REST_TOKEN` = the REST Token
+   
+   (Legacy Vercel KV-provided names `KV_REST_API_URL` / `KV_REST_API_TOKEN` are also honoured automatically.)
+4. Optionally set `KOPPUGPT_RATE_LIMIT_PER_MINUTE` (default `20`).
+5. Redeploy. Verify in the function logs: requests should no longer show the one-time `koppugpt_rate_limit_memory_only` warning, and timing logs (`koppugpt_chat_timing`) should carry `"backend":"upstash"` on `rate_limited` outcomes.
+
+Never commit these values to Git or paste them into chat/issues — they belong only in the deployment's environment configuration. As an additional layer, a Vercel Firewall (WAF) rate-limit rule for `/api/chat` can be configured in the Vercel dashboard; it complements, and does not replace, the application limiter above.
 
 > Note: if the Vercel dashboard shows two projects for this repository (e.g. a duplicate such as `koppugpt8263`), make sure only the intended project is connected to this repo's `main` branch and production domain. This repository contains no `vercel.json`, so project settings (root directory, framework preset, environment variables) live in the Vercel dashboard, not in Git.

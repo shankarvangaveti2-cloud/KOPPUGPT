@@ -62,6 +62,15 @@ function buildApiHistory(
     used += tokens;
   }
 
+  // Some endpoints (e.g. Nemotron Lightning) require strictly
+  // alternating roles after the system message. A budget window cut
+  // mid-turn can start with an assistant message - drop leading
+  // assistant turns (they contextually depend on their dropped user
+  // turn anyway). The latest user message is last, never affected.
+  while (recent.length > 1 && recent[0].role !== "user") {
+    recent.shift();
+  }
+
   // Preserve the opening exchange (task/context-setting turns) when it
   // still fits alongside the recent window.
   const first = usable[0];
@@ -724,7 +733,7 @@ export default function Home() {
 
       // Streaming renders are throttled: applying every token delta to
       // React state re-renders the whole app (and re-parses all
-      // Markdown) per chunk. Flushing at most every ~80ms keeps output
+      // Markdown) per chunk. Flushing at most every 80-200ms keeps output
       // feeling live while cutting that work by an order of magnitude;
       // the accumulated answer is always flushed on completion.
       let lastFlushAt = 0;
@@ -786,7 +795,11 @@ export default function Home() {
             if (!isCurrentRequest(conversationId, seq, controller)) return;
 
             answer += delta;
-            if (Date.now() - lastFlushAt >= 80) {
+            // Longer answers cost more per Markdown re-parse, so back
+            // the flush rate off as the answer grows (still visually
+            // live, and the final flush is unconditional).
+            const flushIntervalMs = answer.length > 8_000 ? 200 : 80;
+            if (Date.now() - lastFlushAt >= flushIntervalMs) {
               flushAnswer();
             }
           }
