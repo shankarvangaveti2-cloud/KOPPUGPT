@@ -105,7 +105,20 @@ function loadUpstashLimiter(): Promise<UpstashRatelimit | null> {
         process.env.UPSTASH_REDIS_REST_TOKEN ||
         process.env.KV_REST_API_TOKEN;
 
-      if (!url || !token) return null;
+      if (!url || !token) {
+        // Loud, once: a production deploy without shared-store
+        // credentials is protected only per-instance (limits reset on
+        // cold starts and differ across serverless instances).
+        if (process.env.NODE_ENV === "production") {
+          console.warn(
+            "koppugpt_rate_limit_memory_only: UPSTASH_REDIS_REST_URL/TOKEN " +
+              "(or KV_REST_API_URL/TOKEN) not configured; per-IP limits " +
+              "are per-instance only. Configure Upstash/Vercel KV for " +
+              "production rate limiting."
+          );
+        }
+        return null;
+      }
 
       try {
         const [{ Redis }, { Ratelimit }] = await Promise.all([
@@ -147,11 +160,16 @@ export function getClientIp(headers: Headers): string {
 export async function checkRateLimit(
   key: string
 ): Promise<RateLimitResult> {
+  // Hash the client IP before using it as a limiter key: rate limiting
+  // needs stable buckets, not raw IP addresses stored in Redis/memory.
+  const { createHash } = await import("node:crypto");
+  const hashedKey = createHash("sha256").update(key).digest("hex");
+
   const limiter = await loadUpstashLimiter();
 
   if (limiter) {
     try {
-      const result = await limiter.limit(key);
+      const result = await limiter.limit(hashedKey);
       return {
         success: result.success,
         limit: limitPerMinute,
@@ -174,7 +192,7 @@ export async function checkRateLimit(
     }
   }
 
-  const memory = memoryLimiter.check(key);
+  const memory = memoryLimiter.check(hashedKey);
   return {
     success: memory.success,
     limit: limitPerMinute,

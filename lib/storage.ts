@@ -63,7 +63,14 @@ export async function getConversations(): Promise<Conversation[]> {
   const db = await getDB();
   return (await db.getAll("conversations"))
     .map(normalizeLoadedConversation)
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+    // Pinned conversations first (then most recently updated), so the
+    // pin action visibly sticks across reloads. The page applies the
+    // same ordering to in-memory updates.
+    .sort(
+      (a, b) =>
+        Number(b.pinned ?? false) - Number(a.pinned ?? false) ||
+        b.updatedAt - a.updatedAt
+    );
 }
 
 export async function saveConversation(conversation: Conversation) {

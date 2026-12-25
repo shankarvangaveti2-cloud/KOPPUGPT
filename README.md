@@ -35,12 +35,14 @@ Never commit `.env.local`. The key is read only by server-side route handlers.
 
 The UI offers four modes. The client sends only the category; the server resolves it to an allowlisted NVIDIA model ID (`lib/ai/models.ts`), verified against NVIDIA's catalog on 2026-12-25:
 
-| Mode | NVIDIA model ID | Display name |
-|---|---|---|
-| Shankar Reasoning | `moonshotai/kimi-k3.1-pro` | Kimi K3.1 Pro |
-| Shankar Coding | `z-ai/glm-5.3-flash` | GLM-5.3-Flash |
-| Shankar General | `qwen/qwen4-35b-a3b` | Qwen4-35B-A3B |
-| Shankar Fast | `nvidia/nemotron-3.5-lightning-30b-a3b` | Nemotron 3.5 Lightning 30B A3B |
+| Mode | NVIDIA model ID | Display name | Max output tokens |
+|---|---|---|---|
+| Shankar Reasoning | `moonshotai/kimi-k3.1-pro` | Kimi K3.1 Pro | 8192 |
+| Shankar Coding | `z-ai/glm-5.3-flash` | GLM-5.3-Flash | 8192 |
+| Shankar General | `qwen/qwen4-35b-a3b` | Qwen4-35B-A3B | 4096 |
+| Shankar Fast | `nvidia/nemotron-3.5-lightning-30b-a3b` | Nemotron 3.5 Lightning 30B A3B | 2048 |
+
+Output caps are per-category ceilings (reasoning tokens count against them on thinking models); total generation time is additionally bounded by idle/overall upstream timeouts (120s idle / 600s overall by default, overridable via `KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS` / `KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS`) and by the Stop button.
 
 There is no environment-variable model setting and no fallback model: if the resolved model is unavailable, the request fails with an error naming that model.
 
