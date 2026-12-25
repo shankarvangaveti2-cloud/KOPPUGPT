@@ -2,74 +2,116 @@
 import { NextRequest } from "next/server";
 import { aiConfig } from "@/lib/ai/config";
 import { SYSTEM_PROMPT } from "@/lib/ai/prompts";
-import { chatRequestSchema } from "@/lib/security/validation";
+import {
+  modelHeaders,
+  modelJson,
+  resolveModel,
+  type ResolvedModel,
+} from "@/lib/ai/models";
+import {
+  chatRequestSchema,
+  MAX_REQUEST_BODY_BYTES,
+} from "@/lib/security/validation";
+import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// KOPPUGPT model categories mapped to NVIDIA model IDs. The IDs and
-// display names below were verified against NVIDIA's model catalog
-// (build.nvidia.com / docs.api.nvidia.com) on 2026-12-25:
-//   moonshotai/kimi-k3.1-pro              "Kimi K3.1 Pro"
-//   z-ai/glm-5.3-flash                    "GLM-5.3-Flash"
-//   qwen/qwen4-35b-a3b                    "Qwen4-35B-A3B"
-//   nvidia/nemotron-3.5-lightning-30b-a3b "Nemotron 3.5 Lightning 30B A3B"
-// This map is the only source of model IDs: the client sends a category
-// key ("reasoning" | "coding" | "general" | "fast") and the actual ID is
-// resolved here, so a client-supplied model ID is never trusted.
-const AVAILABLE_MODELS = {
-  reasoning: {
-    name: "Shankar Reasoning",
-    displayName: "Kimi K3.1 Pro",
-    id: "moonshotai/kimi-k3.1-pro",
-  },
-  coding: {
-    name: "Shankar Coding",
-    displayName: "GLM-5.3-Flash",
-    id: "z-ai/glm-5.3-flash",
-  },
-  general: {
-    name: "Shankar General",
-    displayName: "Qwen4-35B-A3B",
-    id: "qwen/qwen4-35b-a3b",
-  },
-  fast: {
-    name: "Shankar Fast",
-    displayName: "Nemotron 3.5 Lightning 30B A3B",
-    id: "nvidia/nemotron-3.5-lightning-30b-a3b",
-  },
-} as const;
-
-type ResolvedModel = (typeof AVAILABLE_MODELS)[ModelCategory];
-
-// Response headers that tell the client exactly which NVIDIA model this
-// request resolved to (and, for streamed chunks, is serving it). Values
-// come only from the allowlist above - never from the client, the
-// environment, or the API key.
-const MODEL_ID_HEADER = "x-koppugpt-model-id";
-const MODEL_NAME_HEADER = "x-koppugpt-model-name";
-
-function modelHeaders(model: ResolvedModel) {
-  return {
-    [MODEL_ID_HEADER]: model.id,
-    [MODEL_NAME_HEADER]: model.displayName,
-  };
+// Timing instrumentation: one structured JSON log line per request
+// (event "koppugpt_chat_timing"). It deliberately contains ONLY
+// operational metadata - durations, counts, category/model IDs,
+// statuses, error names. Never API keys, prompts, or message contents.
+function logChatTiming(fields: Record<string, unknown>) {
+  try {
+    console.info(
+      JSON.stringify({
+        event: "koppugpt_chat_timing",
+        at: new Date().toISOString(),
+        ...fields,
+      })
+    );
+  } catch {
+    // Logging must never break a chat request.
+  }
 }
 
-function modelJson(model: ResolvedModel) {
-  return { modelId: model.id, modelName: model.displayName };
-}
+// Abort the upstream request if NVIDIA produces no bytes for this long
+// (covers slow pre-first-token reasoning as well as stalled streams),
+// and cap total upstream time regardless of activity.
+const UPSTREAM_IDLE_TIMEOUT_MS = 120_000;
+const UPSTREAM_OVERALL_TIMEOUT_MS = 600_000;
 
-type ModelCategory = keyof typeof AVAILABLE_MODELS;
+type BodyReadResult =
+  | { ok: true; text: string }
+  | { ok: false; tooLarge: true };
 
-function isModelCategory(value: unknown): value is ModelCategory {
-  return (
-    typeof value === "string" &&
-    Object.prototype.hasOwnProperty.call(AVAILABLE_MODELS, value)
-  );
+/**
+ * Read the request body with a hard byte cap, enforced while streaming
+ * the body in (not just via the Content-Length header, which clients
+ * can omit or lie about).
+ */
+async function readBodyWithLimit(
+  request: NextRequest,
+  maxBytes: number
+): Promise<BodyReadResult> {
+  const declared = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    return { ok: false, tooLarge: true };
+  }
+
+  if (!request.body) return { ok: true, text: "" };
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return { ok: false, tooLarge: true };
+    }
+    chunks.push(value);
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { ok: true, text: new TextDecoder().decode(merged) };
 }
 
 export async function POST(request: NextRequest) {
+  const receivedAt = Date.now();
+
+  // Per-IP rate limiting first, so abusive traffic is shed before any
+  // body parsing or upstream work. Redis-backed (shared across
+  // serverless instances) when Upstash credentials are configured;
+  // per-instance in-memory otherwise. See lib/security/rate-limit.ts.
+  const rate = await checkRateLimit(getClientIp(request.headers));
+  if (!rate.success) {
+    logChatTiming({
+      outcome: "rate_limited",
+      backend: rate.backend,
+      retryAfterSeconds: rate.retryAfterSeconds,
+    });
+    return Response.json(
+      {
+        error:
+          "Too many requests. Please wait a moment and try again.",
+      },
+      {
+        status: 429,
+        headers: { "Retry-After": String(rate.retryAfterSeconds) },
+      }
+    );
+  }
+
   if (!process.env.NVIDIA_API_KEY) {
     return Response.json(
       { error: "NVIDIA API key is not configured." },
@@ -77,10 +119,21 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let payload: unknown;
+  const bodyResult = await readBodyWithLimit(
+    request,
+    MAX_REQUEST_BODY_BYTES
+  );
+  if (!bodyResult.ok) {
+    logChatTiming({ outcome: "body_too_large" });
+    return Response.json(
+      { error: "Request body is too large." },
+      { status: 413 }
+    );
+  }
 
+  let payload: unknown;
   try {
-    payload = await request.json();
+    payload = JSON.parse(bodyResult.text);
   } catch {
     return Response.json(
       { error: "Request body must be valid JSON." },
@@ -113,22 +166,74 @@ export async function POST(request: NextRequest) {
   }
 
   // Resolve the requested category to its actual NVIDIA model ID on the
-  // server. An unknown or missing category is rejected outright: never
+  // server (allowlist in lib/ai/models.ts). An unknown/missing category
+  // or a client-supplied raw model ID is rejected outright: never
   // silently fall back to a different model than the one requested.
-  if (!isModelCategory(body.model)) {
+  const selectedModel: ResolvedModel | null = resolveModel(body.model);
+  if (!selectedModel) {
     return Response.json(
       { error: "Unknown model. Please choose a model and try again." },
       { status: 400 }
     );
   }
 
-  const selectedModel = AVAILABLE_MODELS[body.model];
+  const category = body.model as string;
   const resolvedModelHeaders = modelHeaders(selectedModel);
+  const inputChars = parsed.data.messages.reduce(
+    (sum, message) => sum + message.content.length,
+    0
+  );
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 90_000);
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let overallTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  let clientCancelled = false;
+
+  const clearTimers = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (overallTimer) clearTimeout(overallTimer);
+    idleTimer = undefined;
+    overallTimer = undefined;
+  };
+
+  const armIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, UPSTREAM_IDLE_TIMEOUT_MS);
+    idleTimer.unref?.();
+  };
+
+  overallTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, UPSTREAM_OVERALL_TIMEOUT_MS);
+  overallTimer.unref?.();
+  armIdleTimer();
+
+  // Exactly one timing log line per resolved request.
+  let timingLogged = false;
+  const logTiming = (
+    outcome: string,
+    extra: Record<string, unknown> = {}
+  ) => {
+    if (timingLogged) return;
+    timingLogged = true;
+    logChatTiming({
+      outcome,
+      category,
+      modelId: selectedModel.id,
+      inputMessageCount: parsed.data.messages.length,
+      inputChars,
+      totalMs: Date.now() - receivedAt,
+      ...extra,
+    });
+  };
 
   try {
+    const fetchStartedAt = Date.now();
     const upstream = await fetch(
       `${aiConfig.baseURL}/chat/completions`,
       {
@@ -144,6 +249,10 @@ export async function POST(request: NextRequest) {
             { role: "system", content: SYSTEM_PROMPT },
             ...parsed.data.messages,
           ],
+          // Per-model sampling/reasoning parameters are intentionally
+          // left uniform until the timing logs above provide real
+          // per-model measurements to optimise against (no credentials
+          // were available to benchmark them in development).
           temperature: 0.6,
           max_tokens: 4096,
           stream: true,
@@ -152,9 +261,11 @@ export async function POST(request: NextRequest) {
         cache: "no-store",
       }
     );
+    const upstreamResponseMs = Date.now() - fetchStartedAt;
 
     if (!upstream.ok) {
       const errorBody = await upstream.text();
+      clearTimers();
 
       let message =
         "The NVIDIA service could not complete this request.";
@@ -172,6 +283,9 @@ export async function POST(request: NextRequest) {
           `is unavailable or not accessible for this API key.`;
       }
 
+      // Upstream error bodies can contain request echoes; log only the
+      // status (and never in the timing line). A short server-console
+      // excerpt remains useful ops signal and stays server-side.
       console.error(
         "NVIDIA upstream error:",
         upstream.status,
@@ -185,7 +299,10 @@ export async function POST(request: NextRequest) {
             ? 502
             : upstream.status;
 
-      clearTimeout(timeout);
+      logTiming("upstream_error", {
+        upstreamStatus: upstream.status,
+        upstreamResponseMs,
+      });
 
       // No fallback to another model: report the resolved model's
       // failure, attributed to that model.
@@ -196,7 +313,11 @@ export async function POST(request: NextRequest) {
     }
 
     if (!upstream.body) {
-      clearTimeout(timeout);
+      clearTimers();
+      logTiming("empty_stream", {
+        upstreamStatus: upstream.status,
+        upstreamResponseMs,
+      });
 
       return Response.json(
         {
@@ -207,31 +328,118 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Observation-only SSE tap: bytes are proxied to the client
+    // unchanged, while frames are peeked at to measure first chunk /
+    // first content token and to count output. Reasoning deltas are
+    // counted separately - they are activity, but not visible content.
+    const tapDecoder = new TextDecoder();
+    let tapBuffer = "";
+    let firstChunkMs: number | undefined;
+    let firstContentMs: number | undefined;
+    let outputContentChars = 0;
+    let outputContentChunks = 0;
+    let reasoningChunks = 0;
+    let completionTokens: number | undefined;
+
+    const tapText = (text: string) => {
+      tapBuffer += text;
+      const lines = tapBuffer.split(/\r?\n/);
+      tapBuffer = lines.pop() ?? "";
+
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+
+        try {
+          const event = JSON.parse(data);
+          const delta = event?.choices?.[0]?.delta;
+          const content =
+            typeof delta?.content === "string" ? delta.content : "";
+
+          if (content) {
+            outputContentChunks += 1;
+            outputContentChars += content.length;
+            if (firstContentMs === undefined) {
+              firstContentMs = Date.now() - receivedAt;
+            }
+          }
+          if (
+            typeof delta?.reasoning_content === "string" &&
+            delta.reasoning_content
+          ) {
+            reasoningChunks += 1;
+          }
+          if (typeof event?.usage?.completion_tokens === "number") {
+            completionTokens = event.usage.completion_tokens;
+          }
+        } catch {
+          // Malformed frame: proxied untouched, simply not measured.
+        }
+      }
+    };
+
+    const streamTimingFields = () => ({
+      upstreamStatus: upstream.status,
+      upstreamResponseMs,
+      ...(firstChunkMs !== undefined ? { firstChunkMs } : {}),
+      ...(firstContentMs !== undefined ? { firstContentMs } : {}),
+      outputContentChars,
+      outputContentChunks,
+      reasoningChunks,
+      ...(completionTokens !== undefined ? { completionTokens } : {}),
+    });
+
     const stream = new ReadableStream({
       async start(destination) {
         const reader = upstream.body!.getReader();
+        armIdleTimer();
 
         try {
-          while (true) {
+          for (;;) {
             const { done, value } = await reader.read();
 
             if (done) break;
 
+            if (firstChunkMs === undefined) {
+              firstChunkMs = Date.now() - receivedAt;
+            }
+            armIdleTimer();
+            tapText(tapDecoder.decode(value, { stream: true }));
             destination.enqueue(value);
           }
 
+          tapText(tapDecoder.decode());
+          logTiming("success", streamTimingFields());
           destination.close();
         } catch (error) {
+          logTiming(
+            clientCancelled
+              ? "client_cancelled"
+              : timedOut
+                ? "timeout"
+                : "upstream_error",
+            {
+              ...streamTimingFields(),
+              errorName:
+                error instanceof Error ? error.name : "unknown_error",
+            }
+          );
           destination.error(error);
         } finally {
+          clearTimers();
           reader.releaseLock();
-          clearTimeout(timeout);
         }
       },
 
       cancel() {
+        // Client went away (Stop button / navigation): abort the
+        // upstream NVIDIA request immediately so no tokens are burned
+        // on a response nobody will read.
+        clientCancelled = true;
         controller.abort();
-        clearTimeout(timeout);
+        clearTimers();
+        logTiming("client_cancelled", streamTimingFields());
       },
     });
 
@@ -240,15 +448,21 @@ export async function POST(request: NextRequest) {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         "X-Accel-Buffering": "no",
-        // Present for the whole stream so the client can attribute this
-        // exact response to the resolved NVIDIA model.
+        // The model RESOLVED BY THIS BACKEND for the requested
+        // category, present for the whole stream. (Which model NVIDIA
+        // actually reported serving the stream arrives in the chunks
+        // themselves; see Phase 5 distinction in lib/ai/models.ts.)
         ...resolvedModelHeaders,
       },
     });
   } catch (error) {
-    clearTimeout(timeout);
+    clearTimers();
 
     if (error instanceof Error && error.name === "AbortError") {
+      logTiming("timeout", {
+        timedOut,
+        errorName: error.name,
+      });
       return Response.json(
         {
           error:
@@ -260,6 +474,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    logTiming("connect_error", {
+      errorName: error instanceof Error ? error.name : "unknown_error",
+    });
     return Response.json(
       {
         error: "Could not connect to NVIDIA. Please try again.",

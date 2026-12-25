@@ -5,14 +5,21 @@ export type Message = {
   content: string;
   createdAt: number;
   status?: "streaming" | "error";
-  // Actual NVIDIA model that produced this response, as reported by the
-  // server for this specific response (resolved-model headers / upstream
-  // stream metadata) - never derived from the currently selected mode.
-  // Optional for compatibility: absent on messages stored before model
-  // transparency existed, and when the server reported no model (e.g.
-  // API not configured).
+  // Model attribution for this specific response, never derived from the
+  // currently selected mode. Two distinct facts are kept apart:
+  // - modelId/modelName: the model RESOLVED BY THE KOPPUGPT BACKEND for
+  //   the requested category (allowlist value from response headers).
+  //   This alone does NOT prove NVIDIA served that model.
+  // - reportedModelId: the model ACTUALLY REPORTED BY NVIDIA in the
+  //   upstream stream metadata, when present.
+  // UI must not present modelId as NVIDIA-confirmed unless
+  // reportedModelId is present and matches (or reportedModelId itself
+  // is shown). Optional for compatibility: absent on messages stored
+  // before model transparency existed, and when the server reported no
+  // model (e.g. API not configured).
   modelId?: string;
   modelName?: string;
+  reportedModelId?: string;
 };
 export type Conversation = {
   id: string;

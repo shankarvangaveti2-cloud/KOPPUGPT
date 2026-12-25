@@ -11,7 +11,8 @@ import remarkGfm from "remark-gfm";
 import type { Conversation, Message, Folder } from "@/types/chat";
 import {
   deleteConversation, deleteFolder, getConversations,
-  getFolders, saveConversation, saveFolder
+  getFolders, saveConversation, saveFolder,
+  replaceDatabase, clearDatabase
 } from "@/lib/storage";
 
 const MODEL_OPTIONS = [
@@ -28,6 +29,53 @@ const isModelCategory = (value: string | null): value is ModelCategory =>
 
 const uid = () => crypto.randomUUID();
 const now = () => Date.now();
+
+// --- Conversation history budgeting -----------------------------------
+// Sending the entire history on every turn makes time-to-first-token
+// grow with conversation length (and long conversations would exceed
+// the API's message cap outright). Instead, send a token-budgeted
+// window: the most recent context that fits, plus the opening exchange
+// when there is room - recent context stays verbatim, early context is
+// preserved when it fits. The latest user message is always included.
+const HISTORY_TOKEN_BUDGET = 16_000;
+// Rough chars-per-token heuristic; deliberately conservative.
+const estimateMessageTokens = (m: Message) =>
+  Math.ceil(m.content.length / 4) + 4;
+
+function buildApiHistory(
+  messages: Message[]
+): { role: Message["role"]; content: string }[] {
+  const usable = messages.filter(m => m.content.trim().length > 0);
+
+  const recent: Message[] = [];
+  let used = 0;
+  for (let i = usable.length - 1; i >= 0; i--) {
+    const tokens = estimateMessageTokens(usable[i]);
+    if (recent.length > 0 && used + tokens > HISTORY_TOKEN_BUDGET) break;
+    recent.unshift(usable[i]);
+    used += tokens;
+  }
+
+  // Preserve the opening exchange (task/context-setting turns) when it
+  // still fits alongside the recent window.
+  const first = usable[0];
+  const second = usable[1];
+  if (first && !recent.includes(first)) {
+    const firstTokens = estimateMessageTokens(first);
+    if (used + firstTokens <= HISTORY_TOKEN_BUDGET) {
+      recent.unshift(first);
+      used += firstTokens;
+      if (second && !recent.includes(second)) {
+        const secondTokens = estimateMessageTokens(second);
+        if (used + secondTokens <= HISTORY_TOKEN_BUDGET) {
+          recent.splice(1, 0, second);
+        }
+      }
+    }
+  }
+
+  return recent.map(m => ({ role: m.role, content: m.content }));
+}
 
 export default function Home() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -76,6 +124,11 @@ export default function Home() {
   const conversationsRef = useRef<Conversation[]>([]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  // Serializes IndexedDB writes per conversation so concurrent
+  // persist() calls (e.g. a rename landing while a stream settles)
+  // cannot complete out of order and overwrite newer state.
+  const persistQueueRef = useRef(new Map<string, Promise<unknown>>());
 
   const active = conversations.find(c => c.id === activeId) || null;
 
@@ -140,14 +193,73 @@ export default function Home() {
     });
   }, [active?.messages, busy]);
 
-  // Save a conversation locally.
-  const persist = async (next: Conversation) => {
-    await saveConversation(next);
+  // Advertised shortcuts: Cmd/Ctrl+K = new conversation (shown on the
+  // New conversation button), "/" = focus conversation search (shown in
+  // the search box). Both were previously decorative. Never hijack
+  // typing in inputs, and let Escape close transient surfaces.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
 
-    setConversations(prev =>
-      [next, ...prev.filter(c => c.id !== next.id)]
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-    );
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setActiveId(null);
+        setInput("");
+        setNotice("");
+        setMobileMenu(false);
+        textareaRef.current?.focus();
+        return;
+      }
+
+      if (e.key === "Escape") {
+        setSettingsOpen(false);
+        setMobileMenu(false);
+        return;
+      }
+
+      if (e.key === "/" && !typing) {
+        e.preventDefault();
+        searchRef.current?.focus();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Save a conversation locally. Writes for the same conversation are
+  // serialized through a per-conversation promise chain so a slower,
+  // older write can never land after (and overwrite) a newer one.
+  const persist = async (next: Conversation) => {
+    const previous =
+      persistQueueRef.current.get(next.id) ?? Promise.resolve();
+
+    const run = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await saveConversation(next);
+
+        setConversations(prev =>
+          [next, ...prev.filter(c => c.id !== next.id)]
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+        );
+      });
+
+    persistQueueRef.current.set(next.id, run);
+
+    try {
+      await run;
+    } finally {
+      if (persistQueueRef.current.get(next.id) === run) {
+        persistQueueRef.current.delete(next.id);
+      }
+    }
   };
 
   // Reflect a conversation's streaming state in both the synchronous ref
@@ -169,11 +281,13 @@ export default function Home() {
     controllersRef.current.get(id) === controller;
 
   // Cancel and invalidate any in-flight request for a conversation, e.g.
-  // when it is deleted or all data is replaced. Bumping the sequence
-  // turns the request's completion callbacks into no-ops, so it cannot
-  // resurrect or overwrite the conversation afterwards.
+  // when it is deleted or all data is replaced. Removing the sequence
+  // entry makes isCurrentRequest false for the in-flight request, turning
+  // its completion callbacks into no-ops, so it cannot resurrect or
+  // overwrite the conversation afterwards. (Deleting rather than
+  // incrementing also keeps the map bounded to in-flight conversations.)
   const invalidateRequest = (id: string) => {
-    requestSeqRef.current.set(id, (requestSeqRef.current.get(id) ?? 0) + 1);
+    requestSeqRef.current.delete(id);
     controllersRef.current.get(id)?.abort();
     controllersRef.current.delete(id);
     if (streamingRef.current.delete(id)) {
@@ -298,18 +412,34 @@ export default function Home() {
     // the try block so the stopped/error paths below can use it.
     let answer = "";
 
-    // Model attribution for THIS response, filled in from the server's
-    // resolved-model response headers (and the upstream stream's own
-    // reported model, when present) as the request progresses. It is
-    // never derived from the currently selected mode in the UI, so it
-    // stays attached to the correct response even if the user switches
-    // mode or conversation while generating.
+    // Client-side timing (console only, no content is logged): when
+    // the first visible content was rendered and total generation
+    // time. The server emits the authoritative per-request timing log.
+    const sendStartedAt = performance.now();
+    let firstVisibleMs: number | undefined;
+
+    // Model attribution for THIS response. Two facts are kept apart:
+    // - responseModelId/Name: model RESOLVED BY THE KOPPUGPT BACKEND
+    //   for the requested category (response headers). Alone, this does
+    //   NOT prove NVIDIA served that model.
+    // - responseReportedModelId: model ACTUALLY REPORTED BY NVIDIA in
+    //   the upstream stream metadata, when present.
+    // Neither is derived from the currently selected mode in the UI, so
+    // attribution stays attached to the correct response even if the
+    // user switches mode or conversation while generating.
     let responseModelId: string | undefined;
     let responseModelName: string | undefined;
-    // Set when the upstream reports a different model than the resolved
-    // one: the resolved display name must then stay cleared even if the
-    // final snapshot is built before that clearing has rendered.
-    let responseModelNameCleared = false;
+    let responseReportedModelId: string | undefined;
+
+    // Display name is only valid alongside the resolved ID it names:
+    // if NVIDIA reported serving a different model, the resolved name
+    // must not be shown paired with the reported ID.
+    const resolvedModelName = () =>
+      responseReportedModelId &&
+      responseModelId &&
+      responseReportedModelId !== responseModelId
+        ? undefined
+        : responseModelName;
 
     // Reflect the model attribution collected so far onto this
     // request's assistant message in state (no-op if superseded).
@@ -326,7 +456,8 @@ export default function Home() {
                     ? {
                         ...m,
                         modelId: responseModelId,
-                        modelName: responseModelName
+                        modelName: resolvedModelName(),
+                        reportedModelId: responseReportedModelId
                       }
                     : m
                 )
@@ -352,6 +483,11 @@ export default function Home() {
         m => m.id === assistantMessage.id
       );
 
+      const reportedDiffers =
+        responseReportedModelId &&
+        responseModelId &&
+        responseReportedModelId !== responseModelId;
+
       return {
         ...(latest ?? base),
         messages: base.messages.map(m =>
@@ -361,9 +497,12 @@ export default function Home() {
                 content: assistantContent,
                 status,
                 modelId: responseModelId ?? latestAssistant?.modelId,
-                modelName: responseModelNameCleared
+                modelName: reportedDiffers
                   ? undefined
-                  : responseModelName ?? latestAssistant?.modelName
+                  : responseModelName ?? latestAssistant?.modelName,
+                reportedModelId:
+                  responseReportedModelId ??
+                  latestAssistant?.reportedModelId
               }
             : m
         ),
@@ -372,12 +511,12 @@ export default function Home() {
     };
 
     try {
-      const history = base.messages
-        .filter(m => m.id !== assistantMessage.id)
-        .map(m => ({
-          role: m.role,
-          content: m.content
-        }));
+      // Token-budgeted history (recent context + opening exchange when
+      // it fits) instead of the full transcript: keeps requests within
+      // server limits and time-to-first-token bounded on long chats.
+      const history = buildApiHistory(
+        base.messages.filter(m => m.id !== assistantMessage.id)
+      );
 
       const response = await fetch("/api/chat", {
         method: "POST",
@@ -428,6 +567,40 @@ export default function Home() {
 
       let buffer = "";
 
+      // Streaming renders are throttled: applying every token delta to
+      // React state re-renders the whole app (and re-parses all
+      // Markdown) per chunk. Flushing at most every ~80ms keeps output
+      // feeling live while cutting that work by an order of magnitude;
+      // the accumulated answer is always flushed on completion.
+      let lastFlushAt = 0;
+      const flushAnswer = () => {
+        if (!isCurrentRequest(conversationId, seq, controller)) return;
+
+        lastFlushAt = Date.now();
+        if (answer && firstVisibleMs === undefined) {
+          firstVisibleMs = Math.round(performance.now() - sendStartedAt);
+        }
+
+        const updatedAt = now();
+        setConversations(prev =>
+          prev
+            .map(c =>
+              c.id === conversationId
+                ? {
+                    ...c,
+                    messages: c.messages.map(m =>
+                      m.id === assistantMessage.id
+                        ? { ...m, content: answer }
+                        : m
+                    ),
+                    updatedAt
+                  }
+                : c
+            )
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+        );
+      };
+
       const processLine = (line: string) => {
         if (!line.startsWith("data:")) return;
 
@@ -438,16 +611,13 @@ export default function Home() {
         try {
           const event = JSON.parse(payload);
 
-          // Upstream chunks also report the model that actually served
-          // them. If it differs from the server-resolved model above,
-          // trust the reported ID and drop the resolved display name so
-          // a name can never be paired with the wrong model ID.
+          // Upstream chunks report the model that actually served them
+          // (distinct from the backend-resolved model above). Record it
+          // separately; the UI never relabels one as the other.
           const reportedModel =
             typeof event.model === "string" ? event.model.trim() : "";
-          if (reportedModel && reportedModel !== responseModelId) {
-            responseModelId = reportedModel;
-            responseModelName = undefined;
-            responseModelNameCleared = true;
+          if (reportedModel && reportedModel !== responseReportedModelId) {
+            responseReportedModelId = reportedModel;
             applyModelInfo();
           }
 
@@ -461,29 +631,9 @@ export default function Home() {
             if (!isCurrentRequest(conversationId, seq, controller)) return;
 
             answer += delta;
-
-            // Update only this conversation's assistant message, based on
-            // the latest state rather than the snapshot captured when
-            // this request started. If the user has meanwhile switched
-            // conversation, this still lands in its own conversation.
-            const updatedAt = now();
-            setConversations(prev =>
-              prev
-                .map(c =>
-                  c.id === conversationId
-                    ? {
-                        ...c,
-                        messages: c.messages.map(m =>
-                          m.id === assistantMessage.id
-                            ? { ...m, content: answer }
-                            : m
-                        ),
-                        updatedAt
-                      }
-                    : c
-                )
-                .sort((a, b) => b.updatedAt - a.updatedAt)
-            );
+            if (Date.now() - lastFlushAt >= 80) {
+              flushAnswer();
+            }
           }
         } catch {
           // Ignore invalid or non-JSON SSE frames.
@@ -512,6 +662,8 @@ export default function Home() {
         processLine(buffer);
       }
 
+      flushAnswer();
+
       // Persist only if this is still the current request for this
       // conversation; a stale request finishing late must not overwrite
       // a newer conversation state or IndexedDB entry.
@@ -537,7 +689,17 @@ export default function Home() {
             : "Something went wrong.";
 
         if (isCurrentRequest(conversationId, seq, controller)) {
-          await persist(snapshot(message, "error"));
+          // Preserve any partial answer produced before the failure
+          // (e.g. an upstream disconnect mid-stream) instead of
+          // replacing it wholesale with the error text.
+          await persist(
+            snapshot(
+              answer
+                ? `${answer}\n\n---\nGeneration interrupted: ${message}`
+                : message,
+              "error"
+            )
+          );
         }
       }
 
@@ -550,7 +712,24 @@ export default function Home() {
       // currently on screen.
       if (controllersRef.current.get(conversationId) === controller) {
         controllersRef.current.delete(conversationId);
+        if (requestSeqRef.current.get(conversationId) === seq) {
+          requestSeqRef.current.delete(conversationId);
+        }
         setStreaming(conversationId, false);
+
+        // Client-side timing summary (durations/counts only, never
+        // message content). Authoritative timing is logged server-side.
+        console.debug(
+          "[koppugpt timing]",
+          JSON.stringify({
+            category: model,
+            resolvedModelId: responseModelId,
+            reportedModelId: responseReportedModelId,
+            firstVisibleMs,
+            totalMs: Math.round(performance.now() - sendStartedAt),
+            outputChars: answer.length
+          })
+        );
       }
     }
   };
@@ -572,12 +751,18 @@ export default function Home() {
     }
   };
 
+  // Rename/pin merge onto the LATEST rendered conversation rather than
+  // the (possibly stale) row snapshot, so they cannot clobber messages
+  // streamed in since the menu was opened.
+  const latestConversation = (c: Conversation) =>
+    conversationsRef.current.find(x => x.id === c.id) ?? c;
+
   const rename = async (c: Conversation) => {
     const title = window.prompt("Conversation title", c.title);
 
     if (title?.trim()) {
       await persist({
-        ...c,
+        ...latestConversation(c),
         title: title.trim().slice(0, 80),
         updatedAt: now()
       });
@@ -585,15 +770,39 @@ export default function Home() {
   };
 
   const togglePin = async (c: Conversation) => {
+    const latest = latestConversation(c);
     await persist({
-      ...c,
-      pinned: !c.pinned,
+      ...latest,
+      pinned: !latest.pinned,
       updatedAt: now()
     });
   };
 
   const copy = async (id: string, content: string) => {
-    await navigator.clipboard.writeText(content);
+    try {
+      await navigator.clipboard.writeText(content);
+    } catch {
+      // Clipboard API unavailable (insecure context, permissions):
+      // fall back to the legacy selection-based copy.
+      const textarea = document.createElement("textarea");
+      textarea.value = content;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      let succeeded = false;
+      try {
+        succeeded = document.execCommand("copy");
+      } catch {
+        succeeded = false;
+      }
+      textarea.remove();
+      if (!succeeded) {
+        setNotice("Copy failed. Your browser blocked clipboard access.");
+        return;
+      }
+    }
+
     setCopied(id);
     setTimeout(() => setCopied(null), 1400);
   };
@@ -628,35 +837,26 @@ export default function Home() {
   const importData = async (file?: File) => {
     if (!file) return;
 
+    // Invalidate in-flight requests FIRST, before any async work: a
+    // stream finishing while the file is being read/parsed must not be
+    // able to persist over (or be overwritten by) the imported data.
+    // Their completion callbacks become no-ops from this point.
+    invalidateAllRequests();
+
     try {
       const data = JSON.parse(await file.text());
 
-      if (
-        data.version !== 1 ||
-        !Array.isArray(data.conversations) ||
-        !Array.isArray(data.folders)
-      ) {
-        throw new Error();
-      }
-
-      for (const c of data.conversations) {
-        await saveConversation(c);
-      }
-
-      for (const f of data.folders) {
-        await saveFolder(f);
-      }
-
-      // Imported data replaces local state; in-flight requests belong to
-      // the pre-import state and must not overwrite the imported data
-      // when they eventually finish.
-      invalidateAllRequests();
+      // Validates the ENTIRE payload and atomically REPLACES all local
+      // data in one IndexedDB transaction (lib/storage.ts). An invalid
+      // file throws before any write, so existing data is untouched -
+      // no partial imports, no silent merging of stale conversations.
+      await replaceDatabase(data);
 
       await refresh();
-      setNotice("Import completed.");
+      setNotice("Import completed. Previous local data was replaced.");
 
     } catch {
-      setNotice("That file is not a valid KOPPUGPT version 1 export.");
+      setNotice("That file is not a valid KOPPUGPT version 1 export. Nothing was imported.");
     }
   };
 
@@ -699,6 +899,7 @@ export default function Home() {
           <div className="sidebar-search">
             <Search size={15} />
             <input
+              ref={searchRef}
               value={query}
               onChange={e => setQuery(e.target.value)}
               placeholder="Search conversations"
@@ -747,7 +948,17 @@ export default function Home() {
                 <button
                   onClick={async () => {
                     await deleteFolder(f.id);
-                    await refresh();
+                    // Update locally instead of refresh(): reloading
+                    // from IndexedDB would drop in-memory conversations
+                    // that are still streaming (not yet persisted).
+                    setFolders(p => p.filter(x => x.id !== f.id));
+                    setConversations(p =>
+                      p.map(c =>
+                        c.folderId === f.id
+                          ? { ...c, folderId: null }
+                          : c
+                      )
+                    );
                   }}
                   aria-label="Delete folder"
                 >
@@ -977,7 +1188,8 @@ export default function Home() {
                       )}
                     </div>
 
-                    {m.role === "assistant" && (m.content || m.modelId) && (
+                    {m.role === "assistant" &&
+                      (m.content || m.modelId || m.reportedModelId) && (
                       <div className="message-actions">
                         {m.content && (
                           <button onClick={() => copy(m.id, m.content)}>
@@ -988,7 +1200,7 @@ export default function Home() {
                           </button>
                         )}
 
-                        {m.modelId && (
+                        {(m.modelId || m.reportedModelId) && (
                           <span className="model-info">
                             <button
                               type="button"
@@ -996,22 +1208,53 @@ export default function Home() {
                               aria-expanded={expandedModel === m.id}
                               aria-label={
                                 expandedModel === m.id
-                                  ? "Hide full model ID"
-                                  : "Reveal full model ID"
+                                  ? "Hide model details"
+                                  : "Reveal model details"
                               }
-                              title={m.modelId}
+                              title={m.reportedModelId ?? m.modelId}
                               onClick={() =>
                                 setExpandedModel(prev =>
                                   prev === m.id ? null : m.id
                                 )
                               }
                             >
-                              {m.modelName ?? m.modelId}
+                              {m.reportedModelId &&
+                              m.modelId &&
+                              m.reportedModelId !== m.modelId
+                                ? m.reportedModelId
+                                : (m.modelName ??
+                                  m.reportedModelId ??
+                                  m.modelId)}
                             </button>
 
-                            {expandedModel === m.id && (
-                              <code className="model-id">{m.modelId}</code>
-                            )}
+                            {expandedModel === m.id &&
+                              (m.reportedModelId &&
+                              m.modelId &&
+                              m.reportedModelId !== m.modelId ? (
+                                <>
+                                  <span className="model-info-kind">
+                                    Reported by NVIDIA
+                                  </span>
+                                  <code className="model-id">
+                                    {m.reportedModelId}
+                                  </code>
+                                  <span className="model-info-kind">
+                                    Resolved by KOPPUGPT
+                                  </span>
+                                  <code className="model-id">{m.modelId}</code>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="model-info-kind">
+                                    {m.reportedModelId
+                                      ? "Reported by NVIDIA · Resolved by KOPPUGPT"
+                                      : "Resolved by KOPPUGPT"}
+                                  </span>
+                                  <code className="model-id">
+                                    {m.reportedModelId ?? m.modelId}
+                                  </code>
+                                </>
+                              ))}
                           </span>
                         )}
                       </div>
@@ -1223,13 +1466,9 @@ export default function Home() {
                   ) {
                     invalidateAllRequests();
 
-                    for (const c of conversations) {
-                      await deleteConversation(c.id);
-                    }
-
-                    for (const f of folders) {
-                      await deleteFolder(f.id);
-                    }
+                    // Single transaction across both stores: clearing
+                    // either completes fully or not at all.
+                    await clearDatabase();
 
                     await refresh();
                     setActiveId(null);

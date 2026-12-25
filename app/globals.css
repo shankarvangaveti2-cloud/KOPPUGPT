@@ -17,3 +17,4 @@
 .model-info{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .model-info-toggle{font-family:"DM Mono",monospace;letter-spacing:.02em}
 .model-id{font:10px "DM Mono",monospace;color:var(--muted);background:var(--surface2);padding:3px 7px;border-radius:5px;overflow-wrap:anywhere}
+.model-info-kind{font-size:10px;color:var(--faint)}
