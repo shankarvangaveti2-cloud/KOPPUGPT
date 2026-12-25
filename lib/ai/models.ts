@@ -9,26 +9,36 @@
 // key ("reasoning" | "coding" | "general" | "fast") and the actual ID is
 // resolved here on the server, so a client-supplied model ID is never
 // trusted (see resolveModel).
+// maxTokens is a per-category output ceiling (reasoning tokens count
+// against it on thinking models): generous where long answers/code are
+// the point, tighter for the fast/general modes so a single abusive or
+// runaway request cannot burn unbounded generation. It does not affect
+// time-to-first-token; total time remains bounded by the route's
+// idle/overall timeouts and the user's Stop button.
 export const AVAILABLE_MODELS = {
   reasoning: {
     name: "Shankar Reasoning",
     displayName: "Kimi K3.1 Pro",
     id: "moonshotai/kimi-k3.1-pro",
+    maxTokens: 8192,
   },
   coding: {
     name: "Shankar Coding",
     displayName: "GLM-5.3-Flash",
     id: "z-ai/glm-5.3-flash",
+    maxTokens: 8192,
   },
   general: {
     name: "Shankar General",
     displayName: "Qwen4-35B-A3B",
     id: "qwen/qwen4-35b-a3b",
+    maxTokens: 4096,
   },
   fast: {
     name: "Shankar Fast",
     displayName: "Nemotron 3.5 Lightning 30B A3B",
     id: "nvidia/nemotron-3.5-lightning-30b-a3b",
+    maxTokens: 2048,
   },
 } as const;
 

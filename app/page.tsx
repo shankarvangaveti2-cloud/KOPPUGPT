@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp, Check, ChevronDown, ChevronLeft, Copy,
   FolderPlus, Menu, MessageSquarePlus, MoreHorizontal,
@@ -29,6 +29,12 @@ const isModelCategory = (value: string | null): value is ModelCategory =>
 
 const uid = () => crypto.randomUUID();
 const now = () => Date.now();
+
+// Single ordering rule (mirrors lib/storage.ts): pinned first, then
+// most recently updated.
+const compareConversations = (a: Conversation, b: Conversation) =>
+  Number(b.pinned ?? false) - Number(a.pinned ?? false) ||
+  b.updatedAt - a.updatedAt;
 
 // --- Conversation history budgeting -----------------------------------
 // Sending the entire history on every turn makes time-to-first-token
@@ -77,6 +83,129 @@ function buildApiHistory(
   return recent.map(m => ({ role: m.role, content: m.content }));
 }
 
+// One rendered message. Memoized: during streaming only the target
+// assistant message gets a new object identity per flush, so all
+// history rows skip re-rendering (and their Markdown re-parsing)
+// while a response streams in.
+const MessageArticle = memo(function MessageArticle({
+  m,
+  isCopied,
+  isModelExpanded,
+  onCopy,
+  onToggleModel,
+}: {
+  m: Message;
+  isCopied: boolean;
+  isModelExpanded: boolean;
+  onCopy: (id: string, content: string) => void;
+  onToggleModel: (id: string) => void;
+}) {
+  return (
+        <article
+          className={`message ${m.role}`}
+          key={m.id}
+        >
+          <div className="message-avatar">
+            {m.role === "user" ? "Y" : "K"}
+          </div>
+
+          <div className="message-body">
+            <div className="message-meta">
+              {m.role === "user" ? "YOU" : "KOPPUGPT"}
+
+              {m.status === "streaming" && (
+                <span className="streaming-label">
+                  <i /> THINKING
+                </span>
+              )}
+            </div>
+
+            <div className="markdown">
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                {m.content || ""}
+              </ReactMarkdown>
+
+              {m.status === "streaming" && !m.content && (
+                <span className="typing-indicator">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              )}
+            </div>
+
+            {m.role === "assistant" &&
+              (m.content || m.modelId || m.reportedModelId) && (
+              <div className="message-actions">
+                {m.content && (
+                  <button onClick={() => onCopy(m.id, m.content)}>
+                    {isCopied
+                      ? <Check size={13} />
+                      : <Copy size={13} />}
+                    {isCopied ? "Copied" : "Copy"}
+                  </button>
+                )}
+
+                {(m.modelId || m.reportedModelId) && (
+                  <span className="model-info">
+                    <button
+                      type="button"
+                      className="model-info-toggle"
+                      aria-expanded={isModelExpanded}
+                      aria-label={
+                        isModelExpanded
+                          ? "Hide model details"
+                          : "Reveal model details"
+                      }
+                      title={m.reportedModelId ?? m.modelId}
+                      onClick={() => onToggleModel(m.id)}
+                    >
+                      {m.reportedModelId &&
+                      m.modelId &&
+                      m.reportedModelId !== m.modelId
+                        ? m.reportedModelId
+                        : (m.modelName ??
+                          m.reportedModelId ??
+                          m.modelId)}
+                    </button>
+
+                    {isModelExpanded &&
+                      (m.reportedModelId &&
+                      m.modelId &&
+                      m.reportedModelId !== m.modelId ? (
+                        <>
+                          <span className="model-info-kind">
+                            Reported by NVIDIA
+                          </span>
+                          <code className="model-id">
+                            {m.reportedModelId}
+                          </code>
+                          <span className="model-info-kind">
+                            Resolved by KOPPUGPT
+                          </span>
+                          <code className="model-id">{m.modelId}</code>
+                        </>
+                      ) : (
+                        <>
+                          <span className="model-info-kind">
+                            {m.reportedModelId
+                              ? "Reported by NVIDIA · Resolved by KOPPUGPT"
+                              : "Resolved by KOPPUGPT"}
+                          </span>
+                          <code className="model-id">
+                            {m.reportedModelId ?? m.modelId}
+                          </code>
+                        </>
+                      ))}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </article>
+  );
+});
+
 export default function Home() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
@@ -123,6 +252,10 @@ export default function Home() {
   // by the snapshot captured when the request started.
   const conversationsRef = useRef<Conversation[]>([]);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  // Auto-scroll only while the user is (near) the bottom; scrolling up
+  // to read history during generation must not be fought by the chat.
+  const stickToBottomRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   // Serializes IndexedDB writes per conversation so concurrent
@@ -132,20 +265,19 @@ export default function Home() {
 
   const active = conversations.find(c => c.id === activeId) || null;
 
-  const visible = useMemo(
-    () =>
-      conversations.filter(
-        c =>
-          !c.archived &&
-          (
-            c.title.toLowerCase().includes(query.toLowerCase()) ||
-            c.messages.some(m =>
-              m.content.toLowerCase().includes(query.toLowerCase())
-            )
-          )
-      ),
-    [conversations, query]
-  );
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    // Fast path (also the common case during streaming): with no query,
+    // skip scanning message bodies entirely.
+    if (!q) return conversations.filter(c => !c.archived);
+
+    return conversations.filter(
+      c =>
+        !c.archived &&
+        (c.title.toLowerCase().includes(q) ||
+          c.messages.some(m => m.content.toLowerCase().includes(q)))
+    );
+  }, [conversations, query]);
 
   // Load conversations and folders.
   const refresh = useCallback(async () => {
@@ -154,7 +286,7 @@ export default function Home() {
       getFolders()
     ]);
 
-    setConversations(cs);
+    setConversations([...cs].sort(compareConversations));
     setFolders(fs);
   }, []);
 
@@ -186,10 +318,22 @@ export default function Home() {
     localStorage.setItem("koppugpt-theme", theme);
   }, [theme]);
 
+  // A new conversation view starts stuck to the bottom.
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({
-      behavior: "smooth",
-      block: "end"
+    stickToBottomRef.current = true;
+  }, [activeId]);
+
+  // Keep up with streaming output without fighting the user: scroll
+  // only when stuck to the bottom, and use instant positioning while
+  // generating (repeatedly restarting a smooth animation on every
+  // streamed flush is janky and expensive); smooth-scroll once when
+  // generation settles.
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: busy ? "auto" : "smooth"
     });
   }, [active?.messages, busy]);
 
@@ -243,11 +387,21 @@ export default function Home() {
     const run = previous
       .catch(() => undefined)
       .then(async () => {
-        await saveConversation(next);
+        try {
+          await saveConversation(next);
+        } catch {
+          // Storage full/blocked: keep the conversation in memory and
+          // tell the user, instead of failing the send() that called
+          // persist() (which would strand a "streaming" placeholder).
+          setNotice(
+            "Local storage could not save this conversation. " +
+              "It remains in memory only — export it before reloading."
+          );
+        }
 
         setConversations(prev =>
           [next, ...prev.filter(c => c.id !== next.id)]
-            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .sort(compareConversations)
         );
       });
 
@@ -402,6 +556,7 @@ export default function Home() {
 
     setActiveId(conversationId);
     setInput("");
+    if (textareaRef.current) textareaRef.current.style.height = "auto";
 
     // Update the interface immediately without waiting for IndexedDB.
     setConversations(prev =>
@@ -597,7 +752,7 @@ export default function Home() {
                   }
                 : c
             )
-            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .sort(compareConversations)
         );
       };
 
@@ -674,7 +829,13 @@ export default function Home() {
       }
 
     } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
+      // Stopped by the user if our own signal fired - check the signal
+      // as well as the error name (stream-read aborts are not named
+      // consistently across browsers).
+      if (
+        controller.signal.aborted ||
+        (error instanceof Error && error.name === "AbortError")
+      ) {
         // Persist the partial answer unless this request has meanwhile
         // been superseded (newer send, deletion, import, clear-all), in
         // which case writing anything would clobber the newer state.
@@ -778,7 +939,9 @@ export default function Home() {
     });
   };
 
-  const copy = async (id: string, content: string) => {
+  // Stable callbacks so memoized message rows do not re-render when
+  // unrelated state (input, streaming flushes) changes.
+  const copy = useCallback(async (id: string, content: string) => {
     try {
       await navigator.clipboard.writeText(content);
     } catch {
@@ -805,7 +968,11 @@ export default function Home() {
 
     setCopied(id);
     setTimeout(() => setCopied(null), 1400);
-  };
+  }, []);
+
+  const toggleModelInfo = useCallback((id: string) => {
+    setExpandedModel(prev => (prev === id ? null : id));
+  }, []);
 
   const exportData = () => {
     const blob = new Blob(
@@ -1092,9 +1259,15 @@ export default function Home() {
         </header>
 
         <div
+          ref={chatScrollRef}
           className={`chat-scroll ${
             active ? "has-chat" : "welcome"
           }`}
+          onScroll={e => {
+            const el = e.currentTarget;
+            stickToBottomRef.current =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 150;
+          }}
         >
           {!active ? (
             <div className="welcome-wrap">
@@ -1155,112 +1328,14 @@ export default function Home() {
           ) : (
             <div className="message-list">
               {active.messages.map(m => (
-                <article
-                  className={`message ${m.role}`}
+<MessageArticle
                   key={m.id}
-                >
-                  <div className="message-avatar">
-                    {m.role === "user" ? "Y" : "K"}
-                  </div>
-
-                  <div className="message-body">
-                    <div className="message-meta">
-                      {m.role === "user" ? "YOU" : "KOPPUGPT"}
-
-                      {m.status === "streaming" && (
-                        <span className="streaming-label">
-                          <i /> THINKING
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="markdown">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {m.content || ""}
-                      </ReactMarkdown>
-
-                      {m.status === "streaming" && !m.content && (
-                        <span className="typing-indicator">
-                          <i />
-                          <i />
-                          <i />
-                        </span>
-                      )}
-                    </div>
-
-                    {m.role === "assistant" &&
-                      (m.content || m.modelId || m.reportedModelId) && (
-                      <div className="message-actions">
-                        {m.content && (
-                          <button onClick={() => copy(m.id, m.content)}>
-                            {copied === m.id
-                              ? <Check size={13} />
-                              : <Copy size={13} />}
-                            {copied === m.id ? "Copied" : "Copy"}
-                          </button>
-                        )}
-
-                        {(m.modelId || m.reportedModelId) && (
-                          <span className="model-info">
-                            <button
-                              type="button"
-                              className="model-info-toggle"
-                              aria-expanded={expandedModel === m.id}
-                              aria-label={
-                                expandedModel === m.id
-                                  ? "Hide model details"
-                                  : "Reveal model details"
-                              }
-                              title={m.reportedModelId ?? m.modelId}
-                              onClick={() =>
-                                setExpandedModel(prev =>
-                                  prev === m.id ? null : m.id
-                                )
-                              }
-                            >
-                              {m.reportedModelId &&
-                              m.modelId &&
-                              m.reportedModelId !== m.modelId
-                                ? m.reportedModelId
-                                : (m.modelName ??
-                                  m.reportedModelId ??
-                                  m.modelId)}
-                            </button>
-
-                            {expandedModel === m.id &&
-                              (m.reportedModelId &&
-                              m.modelId &&
-                              m.reportedModelId !== m.modelId ? (
-                                <>
-                                  <span className="model-info-kind">
-                                    Reported by NVIDIA
-                                  </span>
-                                  <code className="model-id">
-                                    {m.reportedModelId}
-                                  </code>
-                                  <span className="model-info-kind">
-                                    Resolved by KOPPUGPT
-                                  </span>
-                                  <code className="model-id">{m.modelId}</code>
-                                </>
-                              ) : (
-                                <>
-                                  <span className="model-info-kind">
-                                    {m.reportedModelId
-                                      ? "Reported by NVIDIA · Resolved by KOPPUGPT"
-                                      : "Resolved by KOPPUGPT"}
-                                  </span>
-                                  <code className="model-id">
-                                    {m.reportedModelId ?? m.modelId}
-                                  </code>
-                                </>
-                              ))}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </article>
+                  m={m}
+                  isCopied={copied === m.id}
+                  isModelExpanded={expandedModel === m.id}
+                  onCopy={copy}
+                  onToggleModel={toggleModelInfo}
+                />
               ))}
 
               <div ref={bottomRef} />
@@ -1289,6 +1364,9 @@ export default function Home() {
                   Math.min(e.target.scrollHeight, 180) + "px";
               }}
               onKeyDown={e => {
+                // Never send mid-IME-composition (Enter there confirms
+                // a candidate, it must not submit the message).
+                if (e.nativeEvent.isComposing) return;
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   send();
@@ -1346,7 +1424,12 @@ export default function Home() {
             }
           }}
         >
-          <section className="settings-modal">
+          <section
+            className="settings-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Settings"
+          >
             <div className="settings-head">
               <div>
                 <span className="section-label">PREFERENCES</span>

@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+/* Fonts are loaded via <link> in app/layout.tsx (see there). */
 @import "tailwindcss";
 :root{--bg:#0b0d12;--side:#0e1118;--panel:#11151d;--surface:#171d27;--surface2:#1d2531;--line:#252d3a;--text:#f1f3f8;--muted:#929bad;--faint:#606b7d;--accent:#7898ff;--accent2:#a2b5ff;--danger:#f17d82;--shadow:0 24px 80px rgba(0,0,0,.4)}
 :root[data-theme="light"]{--bg:#f5f6f8;--side:#eceff3;--panel:#fafbfc;--surface:#fff;--surface2:#edf0f5;--line:#dce1e9;--text:#18202c;--muted:#657184;--faint:#8d97a6;--accent:#4268d9;--accent2:#365bc9;--danger:#c84750;--shadow:0 24px 80px rgba(25,35,55,.15)}

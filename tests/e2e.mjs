@@ -64,6 +64,21 @@ const mock = http.createServer((req, res) => {
       return;
     }
 
+    const errMatch = text.match(/ERR(401|403|429|500)/);
+    if (errMatch) {
+      res.writeHead(Number(errMatch[1]), {
+        "Content-Type": "application/json",
+      });
+      res.end(JSON.stringify({ error: { message: "mock upstream error" } }));
+      return;
+    }
+
+    if (text.includes("EMPTY200")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end();
+      return;
+    }
+
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const chunk = content =>
       `data: ${JSON.stringify({
@@ -87,6 +102,10 @@ const mock = http.createServer((req, res) => {
       return;
     }
 
+    if (text.includes("MALFORMED")) {
+      res.write("this is not an sse frame\n\n");
+      res.write("data: {broken json\n\n");
+    }
     res.write(chunk("Mock reply "));
     res.write(chunk(`from ${json.model}`));
     res.write(
@@ -253,6 +272,86 @@ try {
     receivedModels.length === before404 + 1
   );
 
+  // 3b) Upstream error mapping: 401/403/429 pass through, 500 -> 502,
+  // each still attributed to the resolved model, no fallback call.
+  for (const [marker, expected] of [
+    ["ERR401", 401],
+    ["ERR403", 403],
+    ["ERR429", 429],
+    ["ERR500", 502],
+  ]) {
+    const callsBefore = receivedModels.length;
+    const res = await postChat(base, {
+      messages: [{ role: "user", content: marker }],
+      model: "general",
+    });
+    const body = await res.json().catch(() => ({}));
+    check(
+      `upstream ${marker} -> ${expected}`,
+      res.status === expected &&
+        res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        body.modelId === "qwen/qwen4-35b-a3b",
+      `status=${res.status}`
+    );
+    check(
+      `upstream ${marker}: exactly one upstream call (no fallback)`,
+      receivedModels.length === callsBefore + 1
+    );
+  }
+
+  // 3c) Empty upstream stream: 200 with no frames (client renders its
+  // empty-response path), headers still attributed.
+  {
+    const res = await postChat(base, {
+      messages: [{ role: "user", content: "EMPTY200" }],
+      model: "fast",
+    });
+    const body = await res.text();
+    check(
+      "empty upstream stream passes through as empty 200",
+      res.status === 200 &&
+        body === "" &&
+        res.headers.get("x-koppugpt-model-id") ===
+          "nvidia/nemotron-3.5-lightning-30b-a3b"
+    );
+  }
+
+  // 3d) Malformed SSE frames from upstream are proxied untouched; the
+  // valid frames around them remain intact for the client parser.
+  {
+    const res = await postChat(base, {
+      messages: [{ role: "user", content: "MALFORMED" }],
+      model: "general",
+    });
+    const body = await res.text();
+    check(
+      "malformed frames pass through, valid frames intact",
+      res.status === 200 &&
+        body.includes("this is not an sse frame") &&
+        body.includes("Mock reply")
+    );
+  }
+
+  // 3e) Concurrent requests for different modes all succeed
+  // independently (backend carries no shared per-request state).
+  {
+    const results = await Promise.all(
+      Object.entries(EXPECTED).map(async ([mode, [modelId]]) => {
+        const res = await postChat(base, {
+          messages: [{ role: "user", content: "concurrent hi" }],
+          model: mode,
+        });
+        const body = await res.text();
+        return (
+          res.status === 200 &&
+          res.headers.get("x-koppugpt-model-id") === modelId &&
+          body.includes(`from ${modelId}`)
+        );
+      })
+    );
+    check("four concurrent mode requests succeed independently", results.every(Boolean));
+  }
+
   // 4) Invalid payloads.
   const upstreamBeforeInvalid = receivedModels.length;
 
@@ -332,6 +431,19 @@ try {
   }
   check("client abort cancels the upstream NVIDIA request", propagated);
 
+  // The same server handles a fresh request normally after an abort.
+  {
+    const res = await postChat(base, {
+      messages: [{ role: "user", content: "hi again" }],
+      model: "fast",
+    });
+    const body = await res.text();
+    check(
+      "request after abort succeeds (retry path)",
+      res.status === 200 && body.includes("Mock reply")
+    );
+  }
+
   await stopApp();
 
   // Phase B: rate limiting (fresh instance, tiny budget).
@@ -350,6 +462,45 @@ try {
   check("4th request over a 3/min budget -> 429", lastStatus === 429);
   check("429 carries Retry-After", Number(retryAfter) >= 1);
   await stopApp();
+
+  // Phase C: upstream idle timeout. With a 400ms idle budget, a stream
+  // that stalls for 8s between chunks must be cut off promptly (not
+  // after the mock's full delay), and the timing log must say timeout.
+  {
+    const timeoutBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+      KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS: "400",
+    });
+    const started = Date.now();
+    let terminatedEarly = false;
+    let readError = false;
+    try {
+      const res = await postChat(timeoutBase, {
+        messages: [{ role: "user", content: "SLOWSTREAM" }],
+        model: "fast",
+      });
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+    } catch {
+      readError = true; // stream errored by the server-side abort
+    }
+    const elapsed = Date.now() - started;
+    terminatedEarly = elapsed < 7_000;
+    check(
+      "stalled stream is cut off by idle timeout (not mock's 8s delay)",
+      terminatedEarly && (readError || elapsed >= 400),
+      `elapsed=${elapsed}ms readError=${readError}`
+    );
+    await new Promise(r => setTimeout(r, 300));
+    const timeoutLogged = appLog
+      .split("\n")
+      .some(line => line.includes('"outcome":"timeout"'));
+    check("timeout outcome recorded in timing log", timeoutLogged);
+    await stopApp();
+  }
 } catch (error) {
   failures += 1;
   console.error("E2E ERROR:", error);

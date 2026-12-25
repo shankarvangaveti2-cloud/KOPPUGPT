@@ -37,9 +37,24 @@ function logChatTiming(fields: Record<string, unknown>) {
 
 // Abort the upstream request if NVIDIA produces no bytes for this long
 // (covers slow pre-first-token reasoning as well as stalled streams),
-// and cap total upstream time regardless of activity.
-const UPSTREAM_IDLE_TIMEOUT_MS = 120_000;
-const UPSTREAM_OVERALL_TIMEOUT_MS = 600_000;
+// and cap total upstream time regardless of activity. Both can be
+// overridden per-deployment (and in tests) via environment; invalid or
+// non-positive values fall back to the defaults.
+function timeoutFromEnv(name: string, fallback: number): number {
+  const parsed = Number(process.env[name]);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.floor(parsed)
+    : fallback;
+}
+
+const UPSTREAM_IDLE_TIMEOUT_MS = timeoutFromEnv(
+  "KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS",
+  120_000
+);
+const UPSTREAM_OVERALL_TIMEOUT_MS = timeoutFromEnv(
+  "KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
+  600_000
+);
 
 type BodyReadResult =
   | { ok: true; text: string }
@@ -254,7 +269,7 @@ export async function POST(request: NextRequest) {
           // per-model measurements to optimise against (no credentials
           // were available to benchmark them in development).
           temperature: 0.6,
-          max_tokens: 4096,
+          max_tokens: selectedModel.maxTokens,
           stream: true,
         }),
         signal: controller.signal,
@@ -283,13 +298,13 @@ export async function POST(request: NextRequest) {
           `is unavailable or not accessible for this API key.`;
       }
 
-      // Upstream error bodies can contain request echoes; log only the
-      // status (and never in the timing line). A short server-console
-      // excerpt remains useful ops signal and stays server-side.
+      // Upstream error bodies can echo request content, so the body is
+      // deliberately NOT logged (status + size only). The user-facing
+      // message below is derived solely from the status code.
       console.error(
         "NVIDIA upstream error:",
         upstream.status,
-        errorBody.slice(0, 500)
+        `bodyBytes=${errorBody.length}`
       );
 
       const status =

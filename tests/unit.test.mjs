@@ -169,6 +169,40 @@ test("import truly replaces existing data atomically", async () => {
   assert.equal(assistant.reportedModelId, "qwen/qwen4-35b-a3b");
 });
 
+test("pinned conversations sort first on load (then newest)", async () => {
+  const conv = (id, updatedAt, pinned) => ({
+    id,
+    title: id,
+    messages: [],
+    createdAt: 1,
+    updatedAt,
+    ...(pinned ? { pinned: true } : {}),
+  });
+  await storage.replaceDatabase({
+    version: 1,
+    conversations: [
+      conv("newest", 300, false),
+      conv("older-pinned", 100, true),
+      conv("middle", 200, false),
+    ],
+    folders: [],
+  });
+
+  const loaded = await storage.getConversations();
+  assert.deepEqual(
+    loaded.map(c => c.id),
+    ["older-pinned", "newest", "middle"]
+  );
+});
+
+test("per-model output limits are wired into the catalog", async () => {
+  const modelsModule = await import("../lib/ai/models.ts");
+  assert.equal(modelsModule.AVAILABLE_MODELS.reasoning.maxTokens, 8192);
+  assert.equal(modelsModule.AVAILABLE_MODELS.coding.maxTokens, 8192);
+  assert.equal(modelsModule.AVAILABLE_MODELS.general.maxTokens, 4096);
+  assert.equal(modelsModule.AVAILABLE_MODELS.fast.maxTokens, 2048);
+});
+
 test("a mid-stream zombie message is normalized on load and import", async () => {
   const payload = sampleExport("zombie-conv", {
     messages: [
