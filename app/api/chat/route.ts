@@ -1,11 +1,13 @@
-
 import { NextRequest } from "next/server";
 import { aiConfig } from "@/lib/ai/config";
 import { SYSTEM_PROMPT } from "@/lib/ai/prompts";
 import {
-  modelHeaders,
-  modelJson,
-  resolveModel,
+  attributionHeaders,
+  attributionJson,
+  AUTO_FALLBACK_CATEGORY,
+  AVAILABLE_MODELS,
+  resolveRequestedMode,
+  type AttributionContext,
   type ResolvedModel,
 } from "@/lib/ai/models";
 import {
@@ -195,26 +197,53 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Resolve the requested category to its actual NVIDIA model ID on the
-  // server (allowlist in lib/ai/models.ts). An unknown/missing category
-  // or a client-supplied raw model ID is rejected outright: never
-  // silently fall back to a different model than the one requested.
-  const selectedModel: ResolvedModel | null = resolveModel(body.model);
-  if (!selectedModel) {
+  // Resolve the requested mode on the server. The client sends a mode
+  // ("auto" or an allowlisted category); the actual NVIDIA model ID is
+  // resolved here from lib/ai/models.ts. "auto" is routed
+  // deterministically (lib/ai/models.ts (Auto routing section)); a manual category is always
+  // honoured exactly. An unknown/missing mode or a client-supplied raw
+  // model ID is rejected outright: never silently fall back to a
+  // different model than the one requested (the single controlled
+  // Auto-mode fallback below is the only exception, and it is
+  // disclosed in headers, logs, and attribution).
+  const resolved = resolveRequestedMode(body.model, parsed.data.messages);
+  if (!resolved) {
     return Response.json(
       { error: "Unknown model. Please choose a model and try again." },
       { status: 400 }
     );
   }
 
-  const category = body.model as string;
-  const resolvedModelHeaders = modelHeaders(selectedModel);
+  const requestedMode = resolved.requestedMode;
+  const autoRouted = resolved.autoRouted;
+  const routeReason = resolved.routeReason;
+  // `selectedModel`/`category` are mutable: the one controlled Auto
+  // fallback (below) may switch them exactly once, before any content
+  // has streamed. In manual mode they never change.
+  let selectedModel: ResolvedModel = resolved.model;
+  let category = resolved.category;
+  let fallbackUsed = false;
+  let fallbackFromModelId: string | undefined;
+  const attemptedModelIds: string[] = [];
+
+  const attribution = (): AttributionContext => ({
+    requestedMode,
+    category,
+    autoRouted,
+    fallbackUsed,
+    fallbackFromModelId,
+  });
+  const headersNow = () => attributionHeaders(selectedModel, attribution());
+
   const inputChars = parsed.data.messages.reduce(
     (sum, message) => sum + message.content.length,
     0
   );
 
-  const controller = new AbortController();
+  // One controller per upstream attempt (a fallback attempt needs a
+  // fresh, un-aborted signal). `controller` always refers to the
+  // in-flight attempt.
+  let controller = new AbortController();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let overallTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
@@ -224,6 +253,24 @@ export async function POST(request: NextRequest) {
   let upstreamPhase: "awaiting_response" | "streaming" =
     "awaiting_response";
   let timeoutPhase: string | undefined;
+  let timeoutKind: "headers" | "idle" | "overall" | undefined;
+
+  // Client disconnect before/during the upstream fetch (Stop button,
+  // navigation, tab close): abort whichever attempt is in flight so no
+  // tokens are burned on a response nobody will read.
+  try {
+    request.signal.addEventListener(
+      "abort",
+      () => {
+        clientCancelled = true;
+        controller.abort();
+      },
+      { once: true }
+    );
+  } catch {
+    // Some runtimes/tests expose no signal; the stream cancel() path
+    // below still handles mid-stream disconnects.
+  }
 
   const clearTimers = () => {
     if (idleTimer) clearTimeout(idleTimer);
@@ -232,11 +279,15 @@ export async function POST(request: NextRequest) {
     overallTimer = undefined;
   };
 
-  const armPhaseTimer = (ms: number) => {
+  const armPhaseTimer = (
+    ms: number,
+    kind: "headers" | "idle"
+  ) => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       timedOut = true;
       timeoutPhase = upstreamPhase;
+      timeoutKind = kind;
       controller.abort();
     }, ms);
     idleTimer.unref?.();
@@ -245,12 +296,14 @@ export async function POST(request: NextRequest) {
   overallTimer = setTimeout(() => {
     timedOut = true;
     timeoutPhase = upstreamPhase;
+    timeoutKind = "overall";
     controller.abort();
   }, UPSTREAM_OVERALL_TIMEOUT_MS);
   overallTimer.unref?.();
-  armPhaseTimer(UPSTREAM_HEADERS_TIMEOUT_MS);
 
-  // Exactly one timing log line per resolved request.
+  // Exactly one timing log line per resolved request (including when
+  // the Auto fallback fires: attemptedModelIds/fallbackUsed describe
+  // both attempts, modelId is the final resolved model).
   let timingLogged = false;
   const logTiming = (
     outcome: string,
@@ -260,7 +313,13 @@ export async function POST(request: NextRequest) {
     timingLogged = true;
     logChatTiming({
       outcome,
+      requestedMode,
       category,
+      autoRouted,
+      ...(routeReason ? { routeReason } : {}),
+      fallbackUsed,
+      ...(fallbackFromModelId ? { fallbackFromModelId } : {}),
+      attemptedModelIds: [...attemptedModelIds],
       // modelId is retained for compatibility; resolvedModelId is the
       // explicit name for the backend-resolved model (reportedModelId
       // in streamTimingFields is the NVIDIA-reported one).
@@ -273,113 +332,201 @@ export async function POST(request: NextRequest) {
     });
   };
 
+  // The single controlled Auto fallback. Eligibility is enforced by
+  // the caller (see the attempt loop): Auto mode only, once only,
+  // retryable failure, and strictly before any content streamed.
+  // Manual mode never falls back.
+  const activateFallback = () => {
+    fallbackUsed = true;
+    fallbackFromModelId = selectedModel.id;
+    category = AUTO_FALLBACK_CATEGORY[category];
+    selectedModel = AVAILABLE_MODELS[category];
+  };
+  const canFallback = (retryable: boolean) =>
+    requestedMode === "auto" && !fallbackUsed && retryable && !clientCancelled;
+
+  const fallbackDisclosure = () =>
+    fallbackUsed
+      ? ` Auto already retried once with the ${selectedModel.displayName} ` +
+        `model after ${fallbackFromModelId} failed before responding.`
+      : "";
+
   try {
-    const fetchStartedAt = Date.now();
-    const upstream = await fetch(
-      `${aiConfig.baseURL}/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-        },
-        body: JSON.stringify({
-          model: selectedModel.id,
-          messages: [
-            { role: "system", content: SYSTEM_PROMPT },
-            ...parsed.data.messages,
-          ],
-          temperature: 0.6,
-          max_tokens: selectedModel.maxTokens,
-          stream: true,
-          // Per-model generation parameters from lib/ai/models.ts.
-          // Sent explicitly because provider defaults are harmful for
-          // latency here (e.g. GLM reasoning_effort defaults to max,
-          // Nemotron reasoning_budget defaults to 16384).
-          ...(selectedModel.reasoningEffort
-            ? { reasoning_effort: selectedModel.reasoningEffort }
-            : {}),
-          ...(selectedModel.reasoningBudget
-            ? { reasoning_budget: selectedModel.reasoningBudget }
-            : {}),
-          ...(selectedModel.chatTemplateKwargs
-            ? { chat_template_kwargs: selectedModel.chatTemplateKwargs }
-            : {}),
-          ...(selectedModel.includeUsageInStream
-            ? { stream_options: { include_usage: true } }
-            : {}),
-        }),
-        signal: controller.signal,
-        cache: "no-store",
+    let upstream: Response | undefined;
+    let upstreamResponseMs = 0;
+
+    // Upstream attempt loop: at most two iterations (primary + the one
+    // controlled Auto fallback). The fallback can only trigger here,
+    // while awaiting response headers - once a stream has started and
+    // been returned to the client, no retry is possible or attempted.
+    for (;;) {
+      attemptedModelIds.push(selectedModel.id);
+      upstreamPhase = "awaiting_response";
+      timedOut = false;
+      timeoutPhase = undefined;
+      timeoutKind = undefined;
+      controller = new AbortController();
+      if (clientCancelled) controller.abort();
+      armPhaseTimer(UPSTREAM_HEADERS_TIMEOUT_MS, "headers");
+
+      const fetchStartedAt = Date.now();
+      let fetchError: unknown;
+      try {
+        upstream = await fetch(
+          `${aiConfig.baseURL}/chat/completions`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
+              "Content-Type": "application/json",
+              Accept: "text/event-stream",
+            },
+            body: JSON.stringify({
+              model: selectedModel.id,
+              messages: [
+                { role: "system", content: SYSTEM_PROMPT },
+                ...parsed.data.messages,
+              ],
+              temperature: 0.6,
+              max_tokens: selectedModel.maxTokens,
+              stream: true,
+              // Per-model generation parameters from lib/ai/models.ts.
+              // Sent explicitly because provider defaults are harmful for
+              // latency here (e.g. GLM reasoning_effort defaults to max,
+              // Nemotron reasoning_budget defaults to 16384).
+              ...(selectedModel.reasoningEffort
+                ? { reasoning_effort: selectedModel.reasoningEffort }
+                : {}),
+              ...(selectedModel.reasoningBudget
+                ? { reasoning_budget: selectedModel.reasoningBudget }
+                : {}),
+              ...(selectedModel.chatTemplateKwargs
+                ? { chat_template_kwargs: selectedModel.chatTemplateKwargs }
+                : {}),
+              ...(selectedModel.includeUsageInStream
+                ? { stream_options: { include_usage: true } }
+                : {}),
+            }),
+            signal: controller.signal,
+            cache: "no-store",
+          }
+        );
+      } catch (error) {
+        fetchError = error;
       }
-    );
-    const upstreamResponseMs = Date.now() - fetchStartedAt;
-    upstreamPhase = "streaming";
 
-    if (!upstream.ok) {
-      const errorBody = await upstream.text();
-      clearTimers();
-
-      let message =
-        "The NVIDIA service could not complete this request.";
-
-      if (upstream.status === 401 || upstream.status === 403) {
-        message = "NVIDIA rejected the API key. Check your server configuration.";
-      } else if (upstream.status === 429) {
-        message = "NVIDIA rate limit reached. Wait a moment and try again.";
-      } else if (upstream.status === 404) {
-        // Name the exact model that could not be reached so an
-        // unavailable/inaccessible model is never mistaken for success
-        // (or for a fallback model).
-        message =
-          `The ${selectedModel.displayName} model (${selectedModel.id}) ` +
-          `is unavailable or not accessible for this API key.`;
+      if (fetchError) {
+        // Retryable pre-content failures: connection errors and a
+        // headers-phase timeout (provider queueing/cold start). An
+        // overall-timeout or client-cancel abort is never retried.
+        const isAbort =
+          fetchError instanceof Error && fetchError.name === "AbortError";
+        const retryable =
+          !clientCancelled && (!isAbort || timeoutKind === "headers");
+        if (canFallback(retryable)) {
+          console.error(
+            "NVIDIA upstream failed before response (attempting Auto fallback):",
+            selectedModel.id,
+            isAbort ? `timeout:${timeoutKind}` : "connect_error"
+          );
+          activateFallback();
+          continue;
+        }
+        throw fetchError;
       }
 
-      // Upstream error bodies can echo request content, so the body is
-      // deliberately NOT logged (status + size only). The user-facing
-      // message below is derived solely from the status code.
-      console.error(
-        "NVIDIA upstream error:",
-        upstream.status,
-        `bodyBytes=${errorBody.length}`
-      );
+      upstreamResponseMs = Date.now() - fetchStartedAt;
+      upstreamPhase = "streaming";
 
-      const status =
-        upstream.status === 429
-          ? 429
-          : upstream.status >= 500
-            ? 502
-            : upstream.status;
+      if (!upstream!.ok) {
+        const status = upstream!.status;
+        // Temporary provider failures (model unavailable 404, rate
+        // limit 429, server 5xx) are eligible for the one Auto
+        // fallback. Auth failures (401/403) and other 4xx are not:
+        // retrying them against another model would mask a server
+        // configuration problem.
+        const retryable = status === 404 || status === 429 || status >= 500;
+        if (canFallback(retryable)) {
+          console.error(
+            "NVIDIA upstream error before content (attempting Auto fallback):",
+            status,
+            selectedModel.id
+          );
+          await upstream!.body?.cancel().catch(() => undefined);
+          activateFallback();
+          continue;
+        }
 
-      logTiming("upstream_error", {
-        upstreamStatus: upstream.status,
-        upstreamResponseMs,
-      });
+        const errorBody = await upstream!.text();
+        clearTimers();
 
-      // No fallback to another model: report the resolved model's
-      // failure, attributed to that model.
-      return Response.json(
-        { error: message, ...modelJson(selectedModel) },
-        { status, headers: resolvedModelHeaders }
-      );
-    }
+        let message =
+          "The NVIDIA service could not complete this request.";
 
-    if (!upstream.body) {
-      clearTimers();
-      logTiming("empty_stream", {
-        upstreamStatus: upstream.status,
-        upstreamResponseMs,
-      });
+        if (status === 401 || status === 403) {
+          message = "NVIDIA rejected the API key. Check your server configuration.";
+        } else if (status === 429) {
+          message = "NVIDIA rate limit reached. Wait a moment and try again.";
+        } else if (status === 404) {
+          // Name the exact model that could not be reached so an
+          // unavailable/inaccessible model is never mistaken for success
+          // (or for a fallback model).
+          message =
+            `The ${selectedModel.displayName} model (${selectedModel.id}) ` +
+            `is unavailable or not accessible for this API key.`;
+        }
+        message += fallbackDisclosure();
 
-      return Response.json(
-        {
-          error: "NVIDIA returned an empty response stream.",
-          ...modelJson(selectedModel),
-        },
-        { status: 502, headers: resolvedModelHeaders }
-      );
+        // Upstream error bodies can echo request content, so the body is
+        // deliberately NOT logged (status + size only). The user-facing
+        // message below is derived solely from the status code.
+        console.error(
+          "NVIDIA upstream error:",
+          status,
+          `bodyBytes=${errorBody.length}`
+        );
+
+        const responseStatus =
+          status === 429 ? 429 : status >= 500 ? 502 : status;
+
+        logTiming("upstream_error", {
+          upstreamStatus: status,
+          upstreamResponseMs,
+        });
+
+        return Response.json(
+          { error: message, ...attributionJson(selectedModel, attribution()) },
+          { status: responseStatus, headers: headersNow() }
+        );
+      }
+
+      if (!upstream!.body) {
+        if (canFallback(true)) {
+          console.error(
+            "NVIDIA returned an empty stream before content (attempting Auto fallback):",
+            selectedModel.id
+          );
+          activateFallback();
+          continue;
+        }
+        clearTimers();
+        logTiming("empty_stream", {
+          upstreamStatus: upstream!.status,
+          upstreamResponseMs,
+        });
+
+        return Response.json(
+          {
+            error:
+              "NVIDIA returned an empty response stream." +
+              fallbackDisclosure(),
+            ...attributionJson(selectedModel, attribution()),
+          },
+          { status: 502, headers: headersNow() }
+        );
+      }
+
+      break;
     }
 
     // Observation-only SSE tap: bytes are proxied to the client
@@ -444,7 +591,7 @@ export async function POST(request: NextRequest) {
     };
 
     const streamTimingFields = () => ({
-      upstreamStatus: upstream.status,
+      upstreamStatus: upstream!.status,
       upstreamResponseMs,
       ...(firstChunkMs !== undefined ? { firstChunkMs } : {}),
       ...(firstContentMs !== undefined ? { firstContentMs } : {}),
@@ -459,8 +606,8 @@ export async function POST(request: NextRequest) {
 
     const stream = new ReadableStream({
       async start(destination) {
-        const reader = upstream.body!.getReader();
-        armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS);
+        const reader = upstream!.body!.getReader();
+        armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS, "idle");
 
         try {
           for (;;) {
@@ -471,7 +618,7 @@ export async function POST(request: NextRequest) {
             if (firstChunkMs === undefined) {
               firstChunkMs = Date.now() - receivedAt;
             }
-            armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS);
+            armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS, "idle");
             tapText(tapDecoder.decode(value, { stream: true }));
             destination.enqueue(value);
           }
@@ -515,30 +662,47 @@ export async function POST(request: NextRequest) {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         "X-Accel-Buffering": "no",
-        // The model RESOLVED BY THIS BACKEND for the requested
-        // category, present for the whole stream. (Which model NVIDIA
-        // actually reported serving the stream arrives in the chunks
-        // themselves; see Phase 5 distinction in lib/ai/models.ts.)
-        ...resolvedModelHeaders,
+        // The model RESOLVED BY THIS BACKEND for the final category
+        // (plus routing/fallback attribution), present for the whole
+        // stream. (Which model NVIDIA actually reported serving the
+        // stream arrives in the chunks themselves.)
+        ...headersNow(),
       },
     });
   } catch (error) {
     clearTimers();
 
+    if (clientCancelled) {
+      logTiming("client_cancelled", {
+        timeoutPhase,
+        errorName:
+          error instanceof Error ? error.name : "unknown_error",
+      });
+      return Response.json(
+        {
+          error: "Request cancelled." + fallbackDisclosure(),
+          ...attributionJson(selectedModel, attribution()),
+        },
+        { status: 499, headers: headersNow() }
+      );
+    }
+
     if (error instanceof Error && error.name === "AbortError") {
       logTiming("timeout", {
         timedOut,
         timeoutPhase,
+        timeoutKind,
         errorName: error.name,
       });
       return Response.json(
         {
           error:
             `The ${selectedModel.displayName} ` +
-            `(${selectedModel.id}) request timed out. Please try again.`,
-          ...modelJson(selectedModel),
+            `(${selectedModel.id}) request timed out. Please try again.` +
+            fallbackDisclosure(),
+          ...attributionJson(selectedModel, attribution()),
         },
-        { status: 504, headers: resolvedModelHeaders }
+        { status: 504, headers: headersNow() }
       );
     }
 
@@ -547,10 +711,12 @@ export async function POST(request: NextRequest) {
     });
     return Response.json(
       {
-        error: "Could not connect to NVIDIA. Please try again.",
-        ...modelJson(selectedModel),
+        error:
+          "Could not connect to NVIDIA. Please try again." +
+          fallbackDisclosure(),
+        ...attributionJson(selectedModel, attribution()),
       },
-      { status: 502, headers: resolvedModelHeaders }
+      { status: 502, headers: headersNow() }
     );
   }
 }

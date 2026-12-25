@@ -61,7 +61,22 @@ const mock = http.createServer((req, res) => {
     res.on("error", () => undefined);
     const text = JSON.stringify(json.messages || []);
 
-    if (text.includes("DELAYEDHEADERS")) {
+    if (text.includes("AUTOFALLBACK") && json.model === "z-ai/glm-5.3-flash") {
+      // Primary (Coding/GLM) fails before any content; Auto should retry once with General.
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "mock glm down" } }));
+      return;
+    }
+
+    if (text.includes("AUTOMIDFAIL")) {
+      // Content begins, then the stream dies: never eligible for fallback.
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ model: json.model, choices: [{ delta: { content: "partial " } }] })}\n\n`);
+      setTimeout(() => { try { res.destroy(); } catch {} }, 60);
+      return;
+    }
+
+    if (text.includes("DELAYEDHEADERS") && json.model === "z-ai/glm-5.3-flash") {
       // Simulate provider queueing: no response headers for 4s.
       setTimeout(() => {
         if (res.destroyed) return;
@@ -260,6 +275,140 @@ try {
     );
   }
 
+
+  // 1c) Auto routing: deterministic category selection + headers.
+  {
+    const autoReq = async (content, model = "auto") => {
+      const res = await postChat(base, {
+        messages: [{ role: "user", content }],
+        model,
+      });
+      const body = await res.text();
+      return { res, body };
+    };
+
+    let r = await autoReq("Please fix this bug in my Python function");
+    check(
+      "auto: coding request routed to Coding/GLM",
+      r.res.status === 200 &&
+        r.res.headers.get("x-koppugpt-category") === "coding" &&
+        r.res.headers.get("x-koppugpt-requested-mode") === "auto" &&
+        r.res.headers.get("x-koppugpt-auto-routed") === "true" &&
+        r.res.headers.get("x-koppugpt-model-id") === "z-ai/glm-5.3-flash"
+    );
+
+    r = await autoReq("Prove the theorem about the integral of x^2");
+    check(
+      "auto: math request routed to Reasoning/Kimi",
+      r.res.status === 200 &&
+        r.res.headers.get("x-koppugpt-category") === "reasoning" &&
+        r.res.headers.get("x-koppugpt-model-id") === "moonshotai/kimi-k3.1-pro"
+    );
+
+    r = await autoReq("What is the capital of France?");
+    check(
+      "auto: simple question routed to Fast/Nemotron",
+      r.res.status === 200 &&
+        r.res.headers.get("x-koppugpt-category") === "fast" &&
+        r.res.headers.get("x-koppugpt-model-id") ===
+          "nvidia/nemotron-3.5-lightning-30b-a3b"
+    );
+
+    r = await autoReq("Tell me a story about a lighthouse keeper and the sea");
+    check(
+      "auto: uncertain request defaults to General/Qwen",
+      r.res.status === 200 &&
+        r.res.headers.get("x-koppugpt-category") === "general" &&
+        r.res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b"
+    );
+
+    r = await autoReq("What is the capital of France?", "coding");
+    check(
+      "manual mode overrides auto routing",
+      r.res.status === 200 &&
+        r.res.headers.get("x-koppugpt-requested-mode") === "coding" &&
+        r.res.headers.get("x-koppugpt-auto-routed") === "false" &&
+        r.res.headers.get("x-koppugpt-category") === "coding"
+    );
+
+    // 1d) Controlled Auto fallback: primary 500 before content -> one
+    // retry with the fallback category, disclosed in headers.
+    {
+      const callsBefore = receivedModels.length;
+      const { res, body } = await autoReq(
+        "AUTOFALLBACK: fix this bug in my code function"
+      );
+      check(
+        "auto fallback: GLM 500 -> General succeeds, disclosed",
+        res.status === 200 &&
+          res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+          res.headers.get("x-koppugpt-category") === "general" &&
+          res.headers.get("x-koppugpt-fallback-used") === "true" &&
+          res.headers.get("x-koppugpt-fallback-from-model-id") ===
+            "z-ai/glm-5.3-flash" &&
+          body.includes("from qwen/qwen4-35b-a3b"),
+        `status=${res.status} model=${res.headers.get("x-koppugpt-model-id")}`
+      );
+      check(
+        "auto fallback: exactly two upstream calls (GLM then Qwen)",
+        JSON.stringify(receivedModels.slice(callsBefore)) ===
+          JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]),
+        JSON.stringify(receivedModels.slice(callsBefore))
+      );
+    }
+
+    // 1e) Auth failures are never retried via fallback (Auto).
+    {
+      const callsBefore = receivedModels.length;
+      const res = await postChat(base, {
+        messages: [
+          {
+            role: "user",
+            content: "ERR401 please fix this bug in my code function",
+          },
+        ],
+        model: "auto",
+      });
+      await res.text();
+      check(
+        "auto: upstream 401 -> no fallback attempt",
+        res.status === 401 &&
+          receivedModels.length === callsBefore + 1 &&
+          res.headers.get("x-koppugpt-fallback-used") === null
+      );
+    }
+
+    // 1f) No fallback after partial output has streamed.
+    {
+      const callsBefore = receivedModels.length;
+      let streamError = false;
+      try {
+        const res = await postChat(base, {
+          messages: [
+            {
+              role: "user",
+              content: "AUTOMIDFAIL fix this bug in my code",
+            },
+          ],
+          model: "auto",
+        });
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      } catch {
+        streamError = true;
+      }
+      await new Promise(r2 => setTimeout(r2, 300));
+      check(
+        "auto: mid-stream failure -> no second upstream attempt",
+        receivedModels.length === callsBefore + 1,
+        `calls=${receivedModels.length - callsBefore} streamError=${streamError}`
+      );
+    }
+  }
+
   // 2) Timing logs exist, carry first-content timing, never the prompt.
   const sentinel = "SENTINEL_PROMPT_DO_NOT_LOG_98765";
   const sentinelRes = await postChat(base, {
@@ -294,6 +443,20 @@ try {
     )
   );
   check("timing log never contains prompt content", !appLog.includes(sentinel));
+  check(
+    "timing log carries auto routing + fallback fields",
+    timingLines.some(
+      t =>
+        t.requestedMode === "auto" &&
+        t.autoRouted === true &&
+        t.fallbackUsed === true &&
+        t.fallbackFromModelId === "z-ai/glm-5.3-flash" &&
+        Array.isArray(t.attemptedModelIds) &&
+        t.attemptedModelIds.length === 2
+    ) &&
+      timingLines.some(t => t.requestedMode === "auto" && t.category === "fast"),
+    JSON.stringify(timingLines.filter(t => t.requestedMode === "auto").slice(0, 3))
+  );
   check(
     "timing log carries resolved + NVIDIA-reported model IDs and usage",
     successes.some(
@@ -590,6 +753,37 @@ try {
       .split("\n")
       .some(line => line.includes('"timeoutPhase":"awaiting_response"'));
     check("headers timeout logged with timeoutPhase", phaseLogged);
+    await stopApp();
+  }
+  // Phase E: headers timeout in Auto mode. GLM withholds headers for
+  // 4s; with a 500ms headers budget the primary times out in the
+  // awaiting_response phase and Auto falls back once to General.
+  {
+    const fbBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+      KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "500",
+    });
+    const started = Date.now();
+    const res = await postChat(fbBase, {
+      messages: [
+        {
+          role: "user",
+          content: "DELAYEDHEADERS fix this bug in my code function",
+        },
+      ],
+      model: "auto",
+    });
+    const body = await res.text();
+    const elapsed = Date.now() - started;
+    check(
+      "auto: headers timeout -> fallback succeeds promptly",
+      res.status === 200 &&
+        elapsed < 4_000 &&
+        res.headers.get("x-koppugpt-fallback-used") === "true" &&
+        res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        body.includes("Mock reply"),
+      `status=${res.status} elapsed=${elapsed}ms`
+    );
     await stopApp();
   }
 } catch (error) {

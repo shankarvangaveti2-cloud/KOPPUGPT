@@ -1,10 +1,11 @@
 "use client";
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import {
   ArrowUp, Check, ChevronDown, ChevronLeft, Copy,
   FolderPlus, Menu, MessageSquarePlus, MoreHorizontal,
-  Plus, Search, Settings2, Square, Trash2, X, Zap
+  Pencil, Plus, RotateCw, Search, Settings2, Square, Trash2, X, Zap
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -15,16 +16,20 @@ import {
   replaceDatabase, clearDatabase
 } from "@/lib/storage";
 
+// "auto" is the default for new users: the server routes each request
+// to a category deterministically (lib/ai/models.ts (Auto routing section)). A saved manual
+// preference always wins over this default.
 const MODEL_OPTIONS = [
+  { value: "auto", label: "Shankar Auto", description: "KOPPUGPT picks the best mode for each request" },
   { value: "reasoning", label: "Shankar Reasoning", description: "Deep thinking and complex problem-solving" },
   { value: "coding", label: "Shankar Coding", description: "Programming, debugging and algorithms" },
   { value: "general", label: "Shankar General", description: "Everyday conversations, learning and writing" },
   { value: "fast", label: "Shankar Fast", description: "Quick answers and low-latency tasks" },
 ] as const;
 
-type ModelCategory = (typeof MODEL_OPTIONS)[number]["value"];
+type ChatMode = (typeof MODEL_OPTIONS)[number]["value"];
 
-const isModelCategory = (value: string | null): value is ModelCategory =>
+const isChatMode = (value: string | null): value is ChatMode =>
   MODEL_OPTIONS.some(option => option.value === value);
 
 const uid = () => crypto.randomUUID();
@@ -92,6 +97,66 @@ function buildApiHistory(
   return recent.map(m => ({ role: m.role, content: m.content }));
 }
 
+// Clipboard write with legacy fallback. Returns false only when the
+// browser blocked every path (the caller surfaces a notice).
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    let succeeded = false;
+    try {
+      succeeded = document.execCommand("copy");
+    } catch {
+      succeeded = false;
+    }
+    textarea.remove();
+    return succeeded;
+  }
+}
+
+// Flatten a React node's text (used to copy a rendered code block).
+function extractNodeText(node: ReactNode): string {
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join("");
+  if (typeof node === "object" && "props" in node) {
+    const child = (node as { props?: { children?: ReactNode } }).props?.children;
+    return extractNodeText(child);
+  }
+  return "";
+}
+
+// Fenced code block wrapper with a working Copy-code button.
+function CodeBlock({ children }: { children?: ReactNode }) {
+  const [copiedCode, setCopiedCode] = useState(false);
+  const copyCode = async () => {
+    const text = extractNodeText(children).replace(/\n$/, "");
+    if (await copyTextToClipboard(text)) {
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1400);
+    }
+  };
+  return (
+    <div className="code-block">
+      <div className="code-block-bar">
+        <span>code</span>
+        <button type="button" className="code-copy" onClick={copyCode}>
+          {copiedCode ? <Check size={12} /> : <Copy size={12} />}
+          {copiedCode ? "Copied" : "Copy code"}
+        </button>
+      </div>
+      <pre>{children}</pre>
+    </div>
+  );
+}
+
 // One rendered message. Memoized: during streaming only the target
 // assistant message gets a new object identity per flush, so all
 // history rows skip re-rendering (and their Markdown re-parsing)
@@ -102,12 +167,16 @@ const MessageArticle = memo(function MessageArticle({
   isModelExpanded,
   onCopy,
   onToggleModel,
+  onEditUser,
+  onRegenerate,
 }: {
   m: Message;
   isCopied: boolean;
   isModelExpanded: boolean;
   onCopy: (id: string, content: string) => void;
   onToggleModel: (id: string) => void;
+  onEditUser: (id: string, content: string) => void;
+  onRegenerate: (id: string) => void;
 }) {
   return (
         <article
@@ -130,18 +199,36 @@ const MessageArticle = memo(function MessageArticle({
             </div>
 
             <div className="markdown">
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+                }}
+              >
                 {m.content || ""}
               </ReactMarkdown>
 
               {m.status === "streaming" && !m.content && (
-                <span className="typing-indicator">
-                  <i />
-                  <i />
-                  <i />
-                </span>
+                <>
+                  <span className="typing-indicator">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span className="waiting-note">
+                    Waiting for the first content…
+                  </span>
+                </>
               )}
             </div>
+
+            {m.role === "user" && (
+              <div className="message-actions">
+                <button onClick={() => onEditUser(m.id, m.content)}>
+                  <Pencil size={13} /> Edit
+                </button>
+              </div>
+            )}
 
             {m.role === "assistant" &&
               (m.content || m.modelId || m.reportedModelId) && (
@@ -153,6 +240,19 @@ const MessageArticle = memo(function MessageArticle({
                       : <Copy size={13} />}
                     {isCopied ? "Copied" : "Copy"}
                   </button>
+                )}
+
+                {m.status !== "streaming" && (
+                  <button onClick={() => onRegenerate(m.id)}>
+                    <RotateCw size={13} />
+                    {m.status === "error" ? "Retry" : "Regenerate"}
+                  </button>
+                )}
+
+                {m.fallbackUsed && (
+                  <span className="model-info-kind">
+                    Auto fallback used
+                  </span>
                 )}
 
                 {(m.modelId || m.reportedModelId) && (
@@ -178,8 +278,9 @@ const MessageArticle = memo(function MessageArticle({
                           m.modelId)}
                     </button>
 
-                    {isModelExpanded &&
-                      (m.reportedModelId &&
+                    {isModelExpanded && (
+                      <>
+                      {(m.reportedModelId &&
                       m.modelId &&
                       m.reportedModelId !== m.modelId ? (
                         <>
@@ -206,6 +307,30 @@ const MessageArticle = memo(function MessageArticle({
                           </code>
                         </>
                       ))}
+                      {(m.requestedMode || m.category || m.fallbackUsed) && (
+                        <>
+                          <span className="model-info-kind">
+                            {m.autoRouted ? "Auto routed" : "Requested mode"}
+                          </span>
+                          <code className="model-id">
+                            {m.autoRouted
+                              ? `Auto \u2192 ${m.category ?? m.requestedMode ?? ""}`
+                              : (m.requestedMode ?? m.category ?? "")}
+                          </code>
+                          {m.fallbackUsed && (
+                            <>
+                              <span className="model-info-kind">
+                                Auto fallback (primary failed before streaming)
+                              </span>
+                              <code className="model-id">
+                                {m.fallbackFromModelId ?? "earlier model"}
+                              </code>
+                            </>
+                          )}
+                        </>
+                      )}
+                      </>
+                    )}
                   </span>
                 )}
               </div>
@@ -224,7 +349,7 @@ export default function Home() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
-  const [model, setModel] = useState<ModelCategory>("general");
+  const [model, setModel] = useState<ChatMode>("auto");
   // In-flight generation is tracked per conversation, not globally: a
   // stream running in one conversation must not block sending in another.
   const [streamingIds, setStreamingIds] =
@@ -260,6 +385,10 @@ export default function Home() {
   // so fields changed in the UI meanwhile (rename, pin) are not clobbered
   // by the snapshot captured when the request started.
   const conversationsRef = useRef<Conversation[]>([]);
+  // Synchronous mirror of activeId so stable edit/regenerate callbacks
+  // can find the live conversation without depending on render state.
+  const activeIdRef = useRef<string | null>(null);
+  const modelRef = useRef<ChatMode>("auto");
   const bottomRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   // Auto-scroll only while the user is (near) the bottom; scrolling up
@@ -315,12 +444,20 @@ export default function Home() {
     if (savedTheme === "light") setTheme("light");
 
     const savedModel = localStorage.getItem("koppugpt-model");
-    if (isModelCategory(savedModel)) setModel(savedModel);
+    if (isChatMode(savedModel)) setModel(savedModel);
   }, [refresh]);
 
   useEffect(() => {
     conversationsRef.current = conversations;
   }, [conversations]);
+
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  useEffect(() => {
+    modelRef.current = model;
+  }, [model]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -502,56 +639,14 @@ export default function Home() {
     controllersRef.current.get(activeId)?.abort();
   };
 
-  // Send a message and process the streaming response.
-  const send = async (text = input) => {
-    const content = text.trim();
-
-    if (!content) return;
-
-    // Block only re-sending in the same conversation while it is still
-    // generating. A new conversation (activeId === null) or a different
-    // idle conversation is never blocked by another conversation's
-    // in-flight request. Guard on the ref so this holds even before
-    // React has re-rendered the previous send.
-    if (activeId && streamingRef.current.has(activeId)) return;
-
-    setNotice("");
-
-    const userMessage: Message = {
-      id: uid(),
-      role: "user",
-      content,
-      createdAt: now()
-    };
-
-    const assistantMessage: Message = {
-      id: uid(),
-      role: "assistant",
-      content: "",
-      createdAt: now(),
-      status: "streaming"
-    };
-
-    const base: Conversation = active
-      ? {
-          ...active,
-          messages: [
-            ...active.messages,
-            userMessage,
-            assistantMessage
-          ],
-          updatedAt: now()
-        }
-      : {
-          id: uid(),
-          title:
-            content.slice(0, 48) +
-            (content.length > 48 ? "…" : ""),
-          messages: [userMessage, assistantMessage],
-          createdAt: now(),
-          updatedAt: now()
-        };
-
+  // Run one generation for a prepared conversation snapshot whose last
+  // message is the streaming assistant placeholder. Shared by send(),
+  // regenerate(), and editAndResend() below so every path gets identical
+  // streaming, attribution, persistence, and stale-request handling.
+  const startGeneration = async (
+    base: Conversation,
+    assistantMessage: Message
+  ) => {
     const conversationId = base.id;
 
     if (streamingRef.current.has(conversationId)) return;
@@ -594,6 +689,13 @@ export default function Home() {
     let responseModelId: string | undefined;
     let responseModelName: string | undefined;
     let responseReportedModelId: string | undefined;
+    // Routing attribution from response headers: requested mode, final
+    // category, Auto routing, and any disclosed fallback.
+    let responseRequestedMode: Message["requestedMode"];
+    let responseCategory: Message["category"];
+    let responseAutoRouted: boolean | undefined;
+    let responseFallbackUsed: boolean | undefined;
+    let responseFallbackFromModelId: string | undefined;
 
     // Display name is only valid alongside the resolved ID it names:
     // if NVIDIA reported serving a different model, the resolved name
@@ -621,7 +723,12 @@ export default function Home() {
                         ...m,
                         modelId: responseModelId,
                         modelName: resolvedModelName(),
-                        reportedModelId: responseReportedModelId
+                        reportedModelId: responseReportedModelId,
+                        requestedMode: responseRequestedMode,
+                        category: responseCategory,
+                        autoRouted: responseAutoRouted,
+                        fallbackUsed: responseFallbackUsed,
+                        fallbackFromModelId: responseFallbackFromModelId
                       }
                     : m
                 )
@@ -666,7 +773,17 @@ export default function Home() {
                   : responseModelName ?? latestAssistant?.modelName,
                 reportedModelId:
                   responseReportedModelId ??
-                  latestAssistant?.reportedModelId
+                  latestAssistant?.reportedModelId,
+                requestedMode:
+                  responseRequestedMode ?? latestAssistant?.requestedMode,
+                category: responseCategory ?? latestAssistant?.category,
+                autoRouted:
+                  responseAutoRouted ?? latestAssistant?.autoRouted,
+                fallbackUsed:
+                  responseFallbackUsed ?? latestAssistant?.fallbackUsed,
+                fallbackFromModelId:
+                  responseFallbackFromModelId ??
+                  latestAssistant?.fallbackFromModelId
               }
             : m
         ),
@@ -689,7 +806,7 @@ export default function Home() {
         },
         body: JSON.stringify({
           messages: history,
-          model
+          model: modelRef.current
         }),
         signal: controller.signal
       });
@@ -702,8 +819,49 @@ export default function Home() {
         response.headers.get("x-koppugpt-model-id")?.trim() || undefined;
       const headerModelName =
         response.headers.get("x-koppugpt-model-name")?.trim() || undefined;
+      const headerRequestedMode =
+        response.headers.get("x-koppugpt-requested-mode")?.trim() || undefined;
+      const headerCategory =
+        response.headers.get("x-koppugpt-category")?.trim() || undefined;
+      const headerAutoRouted =
+        response.headers.get("x-koppugpt-auto-routed")?.trim();
+      const headerFallbackUsed =
+        response.headers.get("x-koppugpt-fallback-used")?.trim();
+      const headerFallbackFrom =
+        response.headers.get("x-koppugpt-fallback-from-model-id")?.trim() ||
+        undefined;
+      if (
+        headerRequestedMode === "auto" ||
+        headerRequestedMode === "reasoning" ||
+        headerRequestedMode === "coding" ||
+        headerRequestedMode === "general" ||
+        headerRequestedMode === "fast"
+      ) {
+        responseRequestedMode = headerRequestedMode;
+      }
+      if (
+        headerCategory === "reasoning" ||
+        headerCategory === "coding" ||
+        headerCategory === "general" ||
+        headerCategory === "fast"
+      ) {
+        responseCategory = headerCategory;
+      }
+      if (headerAutoRouted === "true" || headerAutoRouted === "false") {
+        responseAutoRouted = headerAutoRouted === "true";
+      }
+      if (headerFallbackUsed === "true") {
+        responseFallbackUsed = true;
+        responseFallbackFromModelId = headerFallbackFrom;
+      }
 
-      if (headerModelId || headerModelName) {
+      if (
+        headerModelId ||
+        headerModelName ||
+        responseRequestedMode ||
+        responseCategory ||
+        responseFallbackUsed
+      ) {
         responseModelId = headerModelId ?? responseModelId;
         responseModelName = headerModelName ?? responseModelName;
         applyModelInfo();
@@ -896,9 +1054,13 @@ export default function Home() {
         console.debug(
           "[koppugpt timing]",
           JSON.stringify({
-            category: model,
+            selectedMode: modelRef.current,
             resolvedModelId: responseModelId,
             reportedModelId: responseReportedModelId,
+            requestedMode: responseRequestedMode,
+            category: responseCategory,
+            autoRouted: responseAutoRouted,
+            fallbackUsed: responseFallbackUsed,
             firstVisibleMs,
             totalMs: Math.round(performance.now() - sendStartedAt),
             outputChars: answer.length
@@ -907,6 +1069,144 @@ export default function Home() {
       }
     }
   };
+
+  // Send a new user message (composer, Enter key, suggestion cards).
+  const send = async (text = input) => {
+    const content = text.trim();
+
+    if (!content) return;
+
+    // Block only re-sending in the same conversation while it is still
+    // generating. A new conversation (activeId === null) or a different
+    // idle conversation is never blocked by another conversation's
+    // in-flight request. Guard on the ref so this holds even before
+    // React has re-rendered the previous send.
+    if (activeId && streamingRef.current.has(activeId)) return;
+
+    setNotice("");
+
+    const userMessage: Message = {
+      id: uid(),
+      role: "user",
+      content,
+      createdAt: now()
+    };
+
+    const assistantMessage: Message = {
+      id: uid(),
+      role: "assistant",
+      content: "",
+      createdAt: now(),
+      status: "streaming"
+    };
+
+    const base: Conversation = active
+      ? {
+          ...active,
+          messages: [
+            ...active.messages,
+            userMessage,
+            assistantMessage
+          ],
+          updatedAt: now()
+        }
+      : {
+          id: uid(),
+          title:
+            content.slice(0, 48) +
+            (content.length > 48 ? "…" : ""),
+          messages: [userMessage, assistantMessage],
+          createdAt: now(),
+          updatedAt: now()
+        };
+
+    await startGeneration(base, assistantMessage);
+  };
+
+  // Regenerate (or retry after an error): drop the old assistant
+  // message and re-ask its user turn with the currently selected mode.
+  // Stable callback reading refs so memoized message rows keep their
+  // referential props during streaming.
+  const regenerate = useCallback(
+    async (assistantId: string) => {
+      const conversationId = activeIdRef.current;
+      if (!conversationId || streamingRef.current.has(conversationId)) return;
+      const conv = conversationsRef.current.find(c => c.id === conversationId);
+      if (!conv) return;
+      const idx = conv.messages.findIndex(m => m.id === assistantId);
+      if (idx < 1 || conv.messages[idx].role !== "assistant") return;
+      if (conv.messages[idx - 1].role !== "user") return;
+
+      setNotice("");
+      const assistantMessage: Message = {
+        id: uid(),
+        role: "assistant",
+        content: "",
+        createdAt: now(),
+        status: "streaming"
+      };
+      await startGeneration(
+        {
+          ...conv,
+          messages: [...conv.messages.slice(0, idx), assistantMessage],
+          updatedAt: now()
+        },
+        assistantMessage
+      );
+    },
+    // startGeneration is recreated per render but only reads refs,
+    // setters, and modelRef.current, so capturing the first instance
+    // is safe and keeps memoized rows stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  // Edit a user message and resend: everything from that message onward
+  // (including its old answer) is replaced by the edited exchange.
+  const editAndResend = useCallback(
+    async (userId: string, currentContent: string) => {
+      const conversationId = activeIdRef.current;
+      if (!conversationId || streamingRef.current.has(conversationId)) return;
+      const conv = conversationsRef.current.find(c => c.id === conversationId);
+      if (!conv) return;
+      const idx = conv.messages.findIndex(m => m.id === userId);
+      if (idx < 0 || conv.messages[idx].role !== "user") return;
+
+      const edited = window.prompt("Edit message", currentContent);
+      if (edited === null) return;
+      const content = edited.trim();
+      if (!content || content === currentContent.trim()) return;
+
+      setNotice("");
+      const userMessage: Message = {
+        id: uid(),
+        role: "user",
+        content,
+        createdAt: now()
+      };
+      const assistantMessage: Message = {
+        id: uid(),
+        role: "assistant",
+        content: "",
+        createdAt: now(),
+        status: "streaming"
+      };
+      await startGeneration(
+        {
+          ...conv,
+          messages: [
+            ...conv.messages.slice(0, idx),
+            userMessage,
+            assistantMessage
+          ],
+          updatedAt: now()
+        },
+        assistantMessage
+      );
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
 
   const remove = async (id: string) => {
     if (!window.confirm("Permanently delete this conversation?")) return;
@@ -955,28 +1255,9 @@ export default function Home() {
   // Stable callbacks so memoized message rows do not re-render when
   // unrelated state (input, streaming flushes) changes.
   const copy = useCallback(async (id: string, content: string) => {
-    try {
-      await navigator.clipboard.writeText(content);
-    } catch {
-      // Clipboard API unavailable (insecure context, permissions):
-      // fall back to the legacy selection-based copy.
-      const textarea = document.createElement("textarea");
-      textarea.value = content;
-      textarea.style.position = "fixed";
-      textarea.style.opacity = "0";
-      document.body.appendChild(textarea);
-      textarea.select();
-      let succeeded = false;
-      try {
-        succeeded = document.execCommand("copy");
-      } catch {
-        succeeded = false;
-      }
-      textarea.remove();
-      if (!succeeded) {
-        setNotice("Copy failed. Your browser blocked clipboard access.");
-        return;
-      }
+    if (!(await copyTextToClipboard(content))) {
+      setNotice("Copy failed. Your browser blocked clipboard access.");
+      return;
     }
 
     setCopied(id);
@@ -1241,8 +1522,9 @@ export default function Home() {
                 value={model}
                 onChange={e => {
                   const nextModel = e.target.value;
-                  if (!isModelCategory(nextModel)) return;
+                  if (!isChatMode(nextModel)) return;
                   setModel(nextModel);
+                  modelRef.current = nextModel;
                   localStorage.setItem("koppugpt-model", nextModel);
                 }}
                 aria-label="Choose KOPPUGPT model"
@@ -1348,6 +1630,8 @@ export default function Home() {
                   isModelExpanded={expandedModel === m.id}
                   onCopy={copy}
                   onToggleModel={toggleModelInfo}
+                  onEditUser={editAndResend}
+                  onRegenerate={regenerate}
                 />
               ))}
 

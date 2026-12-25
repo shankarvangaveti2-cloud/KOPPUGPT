@@ -2,9 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import "fake-indexeddb/auto";
 
-const { AVAILABLE_MODELS, resolveModel, isModelCategory } = await import(
+const {
+  AVAILABLE_MODELS, resolveModel, isModelCategory,
+  AUTO_FALLBACK_CATEGORY, BENCHMARK_CANDIDATES, isRequestedMode,
+} = await import("../lib/ai/models.ts");
+const { classifyAutoRequest, resolveRequestedMode } = await import(
   "../lib/ai/models.ts"
 );
+const { SYSTEM_PROMPT } = await import("../lib/ai/prompts.ts");
 const { chatRequestSchema, MAX_TOTAL_INPUT_CHARS } = await import(
   "../lib/security/validation.ts"
 );
@@ -240,4 +245,156 @@ test("a mid-stream zombie message is normalized on load and import", async () =>
   const zombie = loaded.messages[1];
   assert.equal(zombie.status, undefined);
   assert.equal(zombie.content, "Generation stopped.");
+});
+
+test("auto routing: coding, reasoning, fast, and default-general signals", () => {
+  const u = content => [{ role: "user", content }];
+
+  assert.equal(
+    classifyAutoRequest(u("Please fix this bug in my Python function")).category,
+    "coding"
+  );
+  assert.equal(
+    classifyAutoRequest(u("Write a JavaScript function to debounce input")).category,
+    "coding"
+  );
+  assert.equal(
+    classifyAutoRequest(u("Prove the theorem about the integral of x^2")).category,
+    "reasoning"
+  );
+  assert.equal(classifyAutoRequest(u("What is 284 * 37 + 19?")).category, "reasoning");
+  assert.equal(classifyAutoRequest(u("What is the capital of France?")).category, "fast");
+  assert.equal(classifyAutoRequest(u("Hello!")).category, "fast");
+
+  const fallback = classifyAutoRequest(
+    u("Tell me a story about a lighthouse keeper and the sea")
+  );
+  assert.equal(fallback.category, "general");
+  assert.equal(fallback.confidence, "low");
+});
+
+test("auto routing: short follow-ups inherit recent user context", () => {
+  const decision = classifyAutoRequest([
+    { role: "user", content: "Write a Python function to sort a list recursively" },
+    { role: "assistant", content: "Here is an implementation..." },
+    { role: "user", content: "why does it fail on empty input?" },
+  ]);
+  assert.equal(decision.category, "coding");
+  assert.equal(decision.reason, "follow-up-coding-context");
+});
+
+test("manual selection always overrides auto routing", () => {
+  const simple = [{ role: "user", content: "What is the capital of France?" }];
+  const manual = resolveRequestedMode("coding", simple);
+  assert.equal(manual.category, "coding");
+  assert.equal(manual.autoRouted, false);
+  assert.equal(manual.requestedMode, "coding");
+
+  const auto = resolveRequestedMode("auto", simple);
+  assert.equal(auto.category, "fast");
+  assert.equal(auto.autoRouted, true);
+  assert.equal(auto.requestedMode, "auto");
+
+  // Unknown modes and raw model IDs never resolve.
+  assert.equal(resolveRequestedMode("bogus", simple), null);
+  assert.equal(resolveRequestedMode("qwen/qwen4-35b-a3b", simple), null);
+  assert.equal(resolveRequestedMode(undefined, simple), null);
+  assert.equal(isRequestedMode("auto"), true);
+  assert.equal(isRequestedMode("general"), true);
+});
+
+test("model eligibility metadata and auto fallback map are consistent", () => {
+  assert.deepEqual(Object.keys(AVAILABLE_MODELS).sort(), [
+    "coding",
+    "fast",
+    "general",
+    "reasoning",
+  ]);
+  for (const model of Object.values(AVAILABLE_MODELS)) {
+    assert.equal(model.availability, "nvidia-hosted");
+    assert.ok(model.endpointVerifiedOn.length > 0);
+    assert.ok(model.eligibilityNote.length > 20);
+    assert.equal(model.id.includes(" "), false);
+  }
+  for (const [from, to] of Object.entries(AUTO_FALLBACK_CATEGORY)) {
+    assert.notEqual(from, to);
+    assert.ok(AVAILABLE_MODELS[to], `fallback target ${to} must exist`);
+  }
+});
+
+test("benchmark candidates include challengers with documented params only", () => {
+  const ids = BENCHMARK_CANDIDATES.map(c => c.id);
+  for (const expected of [
+    "moonshotai/kimi-k3.1-pro",
+    "z-ai/glm-5.3-flash",
+    "qwen/qwen4-35b-a3b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "poolside/laguna-xs-2.1",
+    "stepfun-ai/step-5-preview",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  ]) {
+    assert.ok(ids.includes(expected), `missing candidate ${expected}`);
+  }
+  const step5 = BENCHMARK_CANDIDATES.find(c => c.id === "stepfun-ai/step-5-preview");
+  assert.equal(step5.status, "challenger");
+  // NVIDIA's Step-5 reference documents no reasoning_effort parameter.
+  assert.equal(step5.params.reasoning_effort, undefined);
+  const laguna = BENCHMARK_CANDIDATES.find(c => c.id === "poolside/laguna-xs-2.1");
+  assert.equal(laguna.status, "challenger");
+  assert.equal(laguna.intendedCategory, "coding");
+});
+
+test("system prompt keeps identity but has no name-triggered special rules", () => {
+  assert.ok(SYSTEM_PROMPT.includes("Shankar Vangaveti"));
+  assert.ok(SYSTEM_PROMPT.includes("Think beyond answers"));
+  assert.ok(SYSTEM_PROMPT.includes("NVIDIA provides"));
+  assert.equal(SYSTEM_PROMPT.includes("SPECIAL KEYWORD"), false);
+  assert.equal(SYSTEM_PROMPT.toLowerCase().includes("kuthalo"), false);
+  assert.equal(SYSTEM_PROMPT.includes("Badri"), false);
+  assert.equal(SYSTEM_PROMPT.includes("Jashwanth"), false);
+});
+
+test("routing attribution fields survive export/import round trip", async () => {
+  const payload = sampleExport("auto-conv", {
+    messages: [
+      { id: "m1", role: "user", content: "fix this bug in my code", createdAt: 1 },
+      {
+        id: "m2",
+        role: "assistant",
+        content: "fixed",
+        createdAt: 2,
+        modelId: "qwen/qwen4-35b-a3b",
+        requestedMode: "auto",
+        category: "general",
+        autoRouted: true,
+        fallbackUsed: true,
+        fallbackFromModelId: "z-ai/glm-5.3-flash",
+      },
+    ],
+  });
+  await storage.replaceDatabase(payload);
+  const [loaded] = await storage.getConversations();
+  const assistant = loaded.messages[1];
+  assert.equal(assistant.requestedMode, "auto");
+  assert.equal(assistant.category, "general");
+  assert.equal(assistant.autoRouted, true);
+  assert.equal(assistant.fallbackUsed, true);
+  assert.equal(assistant.fallbackFromModelId, "z-ai/glm-5.3-flash");
+
+  // Invalid routing field types are rejected atomically.
+  const bad = sampleExport("bad-auto", {
+    messages: [
+      { id: "m1", role: "user", content: "hi", createdAt: 1 },
+      {
+        id: "m2",
+        role: "assistant",
+        content: "x",
+        createdAt: 2,
+        autoRouted: "yes",
+      },
+    ],
+  });
+  await assert.rejects(() => storage.replaceDatabase(bad));
+  const after = await storage.getConversations();
+  assert.deepEqual(after.map(c => c.id), ["auto-conv"]);
 });
