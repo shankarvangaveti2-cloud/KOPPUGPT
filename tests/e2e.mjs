@@ -45,6 +45,7 @@ function freePort() {
 
 // --- Mock NVIDIA upstream -------------------------------------------------
 const receivedModels = [];
+const receivedBodies = [];
 let upstreamAborts = 0;
 
 const mock = http.createServer((req, res) => {
@@ -56,7 +57,21 @@ const mock = http.createServer((req, res) => {
       json = JSON.parse(body);
     } catch {}
     receivedModels.push(json.model);
+    receivedBodies.push(json);
+    res.on("error", () => undefined);
     const text = JSON.stringify(json.messages || []);
+
+    if (text.includes("DELAYEDHEADERS")) {
+      // Simulate provider queueing: no response headers for 4s.
+      setTimeout(() => {
+        if (res.destroyed) return;
+        try {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end(`data: ${JSON.stringify({ model: json.model, choices: [{ delta: { content: "late" } }] })}\n\n`);
+        } catch {}
+      }, 4_000);
+      return;
+    }
 
     if (text.includes("UPSTREAM404")) {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -112,7 +127,7 @@ const mock = http.createServer((req, res) => {
       `data: ${JSON.stringify({
         model: json.model,
         choices: [{ delta: {} }],
-        usage: { completion_tokens: 7 },
+        usage: { completion_tokens: 7, prompt_tokens: 11 },
       })}\n\n`
     );
     res.write("data: [DONE]\n\n");
@@ -213,6 +228,38 @@ try {
     JSON.stringify(receivedModels)
   );
 
+  // 1b) Per-model generation parameters actually sent upstream.
+  {
+    const byModel = modelId =>
+      receivedBodies.find(b => b.model === modelId);
+    const kimi = byModel("moonshotai/kimi-k3.1-pro");
+    const glm = byModel("z-ai/glm-5.3-flash");
+    const qwen = byModel("qwen/qwen4-35b-a3b");
+    const nemotron = byModel("nvidia/nemotron-3.5-lightning-30b-a3b");
+    check(
+      "Kimi: reasoning_effort=high + stream_options.include_usage",
+      kimi?.reasoning_effort === "high" &&
+        kimi?.stream_options?.include_usage === true &&
+        kimi?.max_tokens === 8192
+    );
+    check(
+      "GLM: reasoning_effort=high (not provider default max) + clear_thinking",
+      glm?.reasoning_effort === "high" &&
+        glm?.chat_template_kwargs?.clear_thinking === true &&
+        glm?.max_tokens === 8192
+    );
+    check(
+      "Nemotron: reasoning_budget capped at 1024, max_tokens 2048",
+      nemotron?.reasoning_budget === 1024 && nemotron?.max_tokens === 2048
+    );
+    check(
+      "Qwen: no reasoning overrides sent (defaults kept), max_tokens 4096",
+      qwen?.reasoning_effort === undefined &&
+        qwen?.reasoning_budget === undefined &&
+        qwen?.max_tokens === 4096
+    );
+  }
+
   // 2) Timing logs exist, carry first-content timing, never the prompt.
   const sentinel = "SENTINEL_PROMPT_DO_NOT_LOG_98765";
   const sentinelRes = await postChat(base, {
@@ -247,6 +294,16 @@ try {
     )
   );
   check("timing log never contains prompt content", !appLog.includes(sentinel));
+  check(
+    "timing log carries resolved + NVIDIA-reported model IDs and usage",
+    successes.some(
+      t =>
+        t.resolvedModelId === t.modelId &&
+        t.reportedModelId === t.modelId &&
+        t.completionTokens === 7 &&
+        t.promptTokens === 11
+    )
+  );
 
   // 3) Upstream 404: clear error, attribution, exactly one upstream call.
   const before404 = receivedModels.length;
@@ -499,6 +556,40 @@ try {
       .split("\n")
       .some(line => line.includes('"outcome":"timeout"'));
     check("timeout outcome recorded in timing log", timeoutLogged);
+    await stopApp();
+  }
+
+  // Phase D: upstream headers timeout. With a 500ms headers budget, a
+  // provider that withholds response headers for 4s (queueing/cold
+  // start) must produce a prompt 504, logged with
+  // timeoutPhase=awaiting_response - distinct from a streaming stall.
+  {
+    const headersBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+      KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "500",
+    });
+    const started = Date.now();
+    const res = await postChat(headersBase, {
+      messages: [{ role: "user", content: "DELAYEDHEADERS" }],
+      model: "coding",
+    });
+    const elapsed = Date.now() - started;
+    const body = await res.json().catch(() => ({}));
+    check(
+      "delayed upstream headers -> 504 before mock responds",
+      res.status === 504 && elapsed < 4_000,
+      `status=${res.status} elapsed=${elapsed}ms`
+    );
+    check(
+      "504 attributes the attempted resolved model",
+      res.headers.get("x-koppugpt-model-id") === "z-ai/glm-5.3-flash" &&
+        body.modelId === "z-ai/glm-5.3-flash"
+    );
+    await new Promise(r => setTimeout(r, 300));
+    const phaseLogged = appLog
+      .split("\n")
+      .some(line => line.includes('"timeoutPhase":"awaiting_response"'));
+    check("headers timeout logged with timeoutPhase", phaseLogged);
     await stopApp();
   }
 } catch (error) {

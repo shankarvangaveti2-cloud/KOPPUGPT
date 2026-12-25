@@ -203,6 +203,30 @@ test("per-model output limits are wired into the catalog", async () => {
   assert.equal(modelsModule.AVAILABLE_MODELS.fast.maxTokens, 2048);
 });
 
+test("per-model generation params override harmful provider defaults", async () => {
+  const { AVAILABLE_MODELS } = await import("../lib/ai/models.ts");
+
+  // GLM defaults to reasoning_effort=max upstream; we request high and
+  // pass NVIDIA-recommended clear_thinking for chat use.
+  assert.equal(AVAILABLE_MODELS.coding.reasoningEffort, "high");
+  assert.equal(
+    AVAILABLE_MODELS.coding.chatTemplateKwargs?.clear_thinking,
+    true
+  );
+
+  // Kimi (Reasoning): explicit high effort + usage in stream.
+  assert.equal(AVAILABLE_MODELS.reasoning.reasoningEffort, "high");
+  assert.equal(AVAILABLE_MODELS.reasoning.includeUsageInStream, true);
+
+  // Nemotron (Fast): reasoning_budget default is 16384; capped.
+  assert.equal(AVAILABLE_MODELS.fast.reasoningBudget, 1024);
+
+  // Qwen (General): deliberate no overrides (measured fast as-is).
+  assert.equal(AVAILABLE_MODELS.general.reasoningEffort, undefined);
+  assert.equal(AVAILABLE_MODELS.general.reasoningBudget, undefined);
+  assert.equal(AVAILABLE_MODELS.general.chatTemplateKwargs, undefined);
+});
+
 test("a mid-stream zombie message is normalized on load and import", async () => {
   const payload = sampleExport("zombie-conv", {
     messages: [

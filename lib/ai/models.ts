@@ -15,18 +15,58 @@
 // runaway request cannot burn unbounded generation. It does not affect
 // time-to-first-token; total time remains bounded by the route's
 // idle/overall timeouts and the user's Stop button.
-export const AVAILABLE_MODELS = {
+//
+// Generation parameters below are set EXPLICITLY per model because the
+// providers' defaults differ wildly (verified against NVIDIA's API
+// references, 2026-12-25):
+// - GLM-5.3-Flash: reasoning_effort defaults to MAX (maximum thinking
+//   budget before any visible token). We request "high" instead, and
+//   pass clear_thinking=true as NVIDIA's chat guidance recommends.
+//   Production evidence: coding requests spent ~104s awaiting the
+//   upstream response with first content at ~112s, vs ~2.5s for
+//   Qwen through identical code - provider default max-thinking plus
+//   queueing/cold-start on that endpoint, not our pipeline.
+// - Kimi K3.1 Pro: reasoning_effort defaults to low; the Reasoning
+//   category promises deep thinking, so we request "high". Its API
+//   reference documents stream_options.include_usage, enabling real
+//   token counts in timing logs.
+// - Qwen4-35B-A3B: enable_thinking defaults to true; measured fast
+//   in production (first content ~2.5s), so no parameter override.
+// - Nemotron Lightning: reasoning_budget defaults to 16384 tokens.
+//   For the Fast category we cap it at 1024 so thinking stays bounded.
+export interface ModelConfig {
+  name: string;
+  displayName: string;
+  id: string;
+  maxTokens: number;
+  reasoningEffort?: "low" | "high" | "max";
+  reasoningBudget?: number;
+  chatTemplateKwargs?: Record<string, unknown>;
+  includeUsageInStream?: boolean;
+}
+
+export type ModelCategory =
+  | "reasoning"
+  | "coding"
+  | "general"
+  | "fast";
+
+export const AVAILABLE_MODELS: Record<ModelCategory, ModelConfig> = {
   reasoning: {
     name: "Shankar Reasoning",
     displayName: "Kimi K3.1 Pro",
     id: "moonshotai/kimi-k3.1-pro",
     maxTokens: 8192,
+    reasoningEffort: "high",
+    includeUsageInStream: true,
   },
   coding: {
     name: "Shankar Coding",
     displayName: "GLM-5.3-Flash",
     id: "z-ai/glm-5.3-flash",
     maxTokens: 8192,
+    reasoningEffort: "high",
+    chatTemplateKwargs: { clear_thinking: true },
   },
   general: {
     name: "Shankar General",
@@ -39,13 +79,11 @@ export const AVAILABLE_MODELS = {
     displayName: "Nemotron 3.5 Lightning 30B A3B",
     id: "nvidia/nemotron-3.5-lightning-30b-a3b",
     maxTokens: 2048,
+    reasoningBudget: 1024,
   },
-} as const;
+};
 
-export type ModelCategory = keyof typeof AVAILABLE_MODELS;
-
-export type ResolvedModel =
-  (typeof AVAILABLE_MODELS)[ModelCategory];
+export type ResolvedModel = ModelConfig;
 
 export function isModelCategory(
   value: unknown
