@@ -43,14 +43,30 @@ export interface ModelConfig {
   reasoningBudget?: number;
   chatTemplateKwargs?: Record<string, unknown>;
   includeUsageInStream?: boolean;
-  // Eligibility metadata (rechecked 2026-12-25 against NVIDIA's
-  // catalogue/API references). A catalogue listing alone does NOT
-  // prove the project key can call the hosted endpoint - that needs
-  // the live benchmark (scripts/benchmark-models.mjs). No deprecated
-  // or research-only model is in this allowlist.
-  availability: "nvidia-hosted";
-  endpointVerifiedOn: string;
+  // Eligibility metadata. Catalogue/hosted-endpoint status and
+  // access with THIS project's API key are separate facts and are
+  // tracked separately below: a model card listing never implies
+  // key access. accessStatus only becomes "live_success" with dated
+  // evidence from the production deployment or the benchmark script
+  // (scripts/benchmark-models.mjs). No deprecated or research-only
+  // model is in this allowlist.
+  endpointStatus:
+    | "nvidia-hosted-free"
+    | "nvidia-hosted"
+    | "partner-only"
+    | "unknown";
+  lifecycleStatus: "current" | "preview" | "deprecated" | "restricted";
+  accessStatus: "unverified" | "live_success" | "live_denied";
+  lastLiveSuccessOn?: string;
+  lastLiveFailureOn?: string;
+  licenseNote: string;
   eligibilityNote: string;
+  // Auto-mode first-visible-content budget for this model (ms). Only
+  // set where production evidence justifies an aggressive budget
+  // (GLM: ~104s to headers observed). Absent = no Auto first-content
+  // deadline beyond the shared phased timeouts. Overridable via
+  // KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS (Auto mode only).
+  firstContentBudgetMs?: number;
 }
 
 export type ModelCategory =
@@ -67,12 +83,17 @@ export const AVAILABLE_MODELS: Record<ModelCategory, ModelConfig> = {
     maxTokens: 8192,
     reasoningEffort: "high",
     includeUsageInStream: true,
-    availability: "nvidia-hosted",
-    endpointVerifiedOn: "2026-12-25",
+    endpointStatus: "nvidia-hosted",
+    lifecycleStatus: "current",
+    accessStatus: "unverified",
+    licenseNote:
+      "Moonshot model licence terms via the NVIDIA model card; verify " +
+      "before relying on specific permissions.",
     eligibilityNote:
       "Hosted endpoint documented. Developer reports on catalog/preview " +
-      "status have been inconsistent, so live validation with the project " +
-      "key via the benchmark script is still required.",
+      "status have been inconsistent, and no dated live success with " +
+      "this project's key has been recorded yet - validate via the " +
+      "benchmark script before treating access as proven.",
   },
   coding: {
     name: "Shankar Coding",
@@ -81,23 +102,36 @@ export const AVAILABLE_MODELS: Record<ModelCategory, ModelConfig> = {
     maxTokens: 8192,
     reasoningEffort: "high",
     chatTemplateKwargs: { clear_thinking: true },
-    availability: "nvidia-hosted",
-    endpointVerifiedOn: "2026-12-25",
+    endpointStatus: "nvidia-hosted-free",
+    lifecycleStatus: "current",
+    accessStatus: "live_success",
+    lastLiveSuccessOn: "2026-12-25",
+    licenseNote:
+      "Zhipu model terms via the NVIDIA model card; hosted free tier " +
+      "operates under NVIDIA API trial terms.",
     eligibilityNote:
-      "Hosted free endpoint documented on the NVIDIA model card; serving " +
-      "in production, but with slow pre-header responses (queueing/cold " +
-      "start) observed 2026-12-25.",
+      "Hosted free endpoint documented on the NVIDIA model card. Live " +
+      "success with the project key evidenced by production timing " +
+      "logs 2026-12-25 (slow pre-header responses: queueing/cold " +
+      "start, ~104s to headers).",
+    firstContentBudgetMs: 20_000,
   },
   general: {
     name: "Shankar General",
     displayName: "Qwen4-35B-A3B",
     id: "qwen/qwen4-35b-a3b",
     maxTokens: 4096,
-    availability: "nvidia-hosted",
-    endpointVerifiedOn: "2026-12-25",
+    endpointStatus: "nvidia-hosted",
+    lifecycleStatus: "current",
+    accessStatus: "live_success",
+    lastLiveSuccessOn: "2026-12-25",
+    licenseNote:
+      "Qwen model terms via the NVIDIA model card; hosted usage under " +
+      "NVIDIA API trial terms.",
     eligibilityNote:
-      "Hosted endpoint documented; serving in production with ~2.5s " +
-      "first visible content (2026-12-25 timing logs).",
+      "Hosted endpoint documented. Live success with the project key " +
+      "evidenced by production timing logs 2026-12-25 (~2.5s first " +
+      "visible content).",
   },
   fast: {
     name: "Shankar Fast",
@@ -105,11 +139,16 @@ export const AVAILABLE_MODELS: Record<ModelCategory, ModelConfig> = {
     id: "nvidia/nemotron-3.5-lightning-30b-a3b",
     maxTokens: 2048,
     reasoningBudget: 1024,
-    availability: "nvidia-hosted",
-    endpointVerifiedOn: "2026-12-25",
+    endpointStatus: "nvidia-hosted",
+    lifecycleStatus: "current",
+    accessStatus: "unverified",
+    licenseNote:
+      "NVIDIA model-card licence terms apply; check the card before " +
+      "relying on specific permissions.",
     eligibilityNote:
       "Hosted endpoint documented; NVIDIA's own small/fast Nemotron " +
-      "variant, chosen for the Fast category.",
+      "variant, chosen for the Fast category. No dated live-success " +
+      "evidence with this project's key recorded yet.",
   },
 };
 
@@ -252,6 +291,10 @@ export interface BenchmarkCandidate {
   intendedCategory: ModelCategory;
   params: Record<string, unknown>;
   note: string;
+  // Same catalogue-vs-key-access distinction as ModelConfig.
+  endpointStatus: "nvidia-hosted-free" | "nvidia-hosted" | "partner-only" | "unknown";
+  lifecycleStatus: "current" | "preview" | "deprecated" | "restricted";
+  accessStatus: "unverified" | "live_success" | "live_denied";
 }
 
 export const BENCHMARK_CANDIDATES: BenchmarkCandidate[] = [
@@ -262,6 +305,9 @@ export const BENCHMARK_CANDIDATES: BenchmarkCandidate[] = [
     intendedCategory: "reasoning",
     params: { reasoning_effort: "high", stream_options: { include_usage: true } },
     note: "Current Reasoning model; live key validation pending.",
+    endpointStatus: "nvidia-hosted",
+    lifecycleStatus: "current",
+    accessStatus: "unverified",
   },
   {
     id: "z-ai/glm-5.3-flash",
@@ -273,6 +319,9 @@ export const BENCHMARK_CANDIDATES: BenchmarkCandidate[] = [
       chat_template_kwargs: { clear_thinking: true },
     },
     note: "Current Coding model. Use --glm-effort low|high|both in the benchmark to A/B reasoning effort.",
+    endpointStatus: "nvidia-hosted-free",
+    lifecycleStatus: "current",
+    accessStatus: "live_success",
   },
   {
     id: "qwen/qwen4-35b-a3b",
@@ -281,6 +330,9 @@ export const BENCHMARK_CANDIDATES: BenchmarkCandidate[] = [
     intendedCategory: "general",
     params: {},
     note: "Current General model; documented defaults (enable_thinking=true).",
+    endpointStatus: "nvidia-hosted",
+    lifecycleStatus: "current",
+    accessStatus: "live_success",
   },
   {
     id: "nvidia/nemotron-3.5-lightning-30b-a3b",
@@ -289,6 +341,9 @@ export const BENCHMARK_CANDIDATES: BenchmarkCandidate[] = [
     intendedCategory: "fast",
     params: { reasoning_budget: 1024 },
     note: "Current Fast model; reasoning_budget capped (provider default 16384).",
+    endpointStatus: "nvidia-hosted",
+    lifecycleStatus: "current",
+    accessStatus: "unverified",
   },
   {
     id: "poolside/laguna-xs-2.1",
@@ -297,6 +352,9 @@ export const BENCHMARK_CANDIDATES: BenchmarkCandidate[] = [
     intendedCategory: "coding",
     params: { temperature: 1, top_p: 0.95 },
     note: "Coding-focused 33B-A3B MoE listed as a Free Endpoint on build.nvidia.com (2026-12-25 check); OpenMDW-1.1 per Poolside. NVIDIA's example uses temperature=1/top_p=0.95. Promote only on live benchmark evidence.",
+    endpointStatus: "nvidia-hosted-free",
+    lifecycleStatus: "current",
+    accessStatus: "unverified",
   },
   {
     id: "stepfun-ai/step-5-preview",
@@ -305,6 +363,9 @@ export const BENCHMARK_CANDIDATES: BenchmarkCandidate[] = [
     intendedCategory: "reasoning",
     params: { temperature: 0.5 },
     note: "Preview checkpoint (~600B total/27B active multimodal). Official reference documents NO reasoning_effort parameter and states reasoning remains enabled (do not send enable_thinking=false) - only documented params are sent. Promote only on live evidence.",
+    endpointStatus: "nvidia-hosted-free",
+    lifecycleStatus: "preview",
+    accessStatus: "unverified",
   },
   {
     id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -313,6 +374,9 @@ export const BENCHMARK_CANDIDATES: BenchmarkCandidate[] = [
     intendedCategory: "reasoning",
     params: {},
     note: "Early-access vision-language model (120B/12B active); reasoning_effort defaults to high per its API reference. Text-only app: candidate for text quality/latency only. Promote only on live evidence.",
+    endpointStatus: "nvidia-hosted",
+    lifecycleStatus: "preview",
+    accessStatus: "unverified",
   },
 ];
 
@@ -333,19 +397,36 @@ export interface RouteDecision {
   confidence: "high" | "low";
 }
 
-const CODING_SIGNALS = [
-  /\b(code|function|bug|debug|debugging|compile|syntax|runtime error|stack trace|exception|refactor|algorithm|api endpoint|sql|query|regex|python|javascript|typescript|java|c\+\+|golang|rust|html|css|json schema)\b/i,
+// Classifier precedence (intent-based; broad single words never route
+// on their own - "function" in a calculus question is mathematics):
+//   1. strong structural coding evidence (fences, stack traces,
+//      compiler errors, file references, code-shaped lines)
+//   2. coding intent (fix/debug/implement/... a code object)
+//   3. strong reasoning evidence (prove, derivative, integral, ...)
+//   4. fast: single-step arithmetic / very simple questions
+//   5. weaker reasoning evidence (multi-op arithmetic, calculations)
+//   6. General (default, low confidence)
+const STRONG_CODING_SIGNALS = [
   /```/,
-  /\b[a-zA-Z_][\w]*\s*\(.*\)\s*\{/, // something like foo(x) {
-  /\b(fix|implement|write|build|create)\b[^.]{0,40}\b(function|class|script|program|app|website|component|query|regex|endpoint)\b/i,
+  /\b(stack trace|compiler error|compilation error|syntax error|typeerror|referenceerror|segmentation fault|segfault)\b/i,
+  /\b[\w./-]+\.(?:py|js|jsx|ts|tsx|java|cpp|cc|c|cs|rb|go|rs|sql|html|css|json|ya?ml|sh)\b(?::\d+)?/i,
+  /\b[a-zA-Z_][\w]*\s*\(.*\)\s*\{/,
+  /^\s*(def|class|function|const|let|var|import|from|public|private|async)\b[^.\n]{0,60}[({=]/m,
 ];
 
-const REASONING_SIGNALS = [
-  /\b(prove|theorem|lemma|integral|derivative|probability|combinatorics|equation|syllogism|logic puzzle|puzzle|paradox)\b/i,
-  /\b(calculate|compute|solve for)\b[^.]{0,60}(\d|x\b|equation|probability|percent|interest)/i,
-  /\d+\s*[+\-*/^=x×÷]\s*\d+/, // arithmetic expression
+const CODING_INTENT =
+  /\b(fix|debug|implement|refactor|build|create|write|generate|optimize|port|convert)\b[^.]{0,50}\b(code|function|class|script|program|bug|component|endpoint|query|regex|algorithm|app|website|service|module|method|handler)\b/i;
+const CODING_INTENT_BARE = /\b(debug|refactor)\b/i;
+
+const STRONG_REASONING_SIGNALS = [
+  /\b(prove|theorem|lemma|corollary|integral|integrate|derivative|differentiate|differential equation|probability|statistics|combinatorics|syllogism|logic puzzle|paradox|derive|solve for)\b/i,
   /\b(step[- ]by[- ]step|work through|reason through|multi[- ]step)\b/i,
   /\b(if .{0,40}then.{0,40}therefore)\b/i,
+];
+
+const REASONING_ARITHMETIC_SIGNALS = [
+  /\d+\s*[+\-*/^=x\u00d7\u00f7]\s*\d+/,
+  /\b(calculate|compute)\b[^.]{0,80}\d/i,
 ];
 
 const SIMPLE_PATTERNS = [
@@ -356,6 +437,20 @@ const SIMPLE_PATTERNS = [
   /\b(one word|in one word|briefly|in a sentence|just the answer)\b/i,
   /^(what time|what day|how old is)\b/i,
 ];
+
+/** True for a single binary operation ("2 + 2", "15% of 240") - a Fast task. */
+function isSimpleArithmetic(text: string): boolean {
+  const t = text
+    .trim()
+    .toLowerCase()
+    .replace(/^(what is|what's|calculate|compute|solve)\s+/, "")
+    .replace(/[?=.\s]+$/, "");
+  if (/^[\d.]+\s*(%|percent)\s+of\s+[\d.]+$/.test(t)) return true;
+  if (!/^[\d\s+\-*/().%^x\u00d7\u00f7]+$/.test(t)) return false;
+  const ops = t.match(/[+\-*/%^x\u00d7\u00f7]/g) ?? [];
+  const nums = t.match(/\d+(?:\.\d+)?/g) ?? [];
+  return ops.length === 1 && nums.length === 2;
+}
 
 const FOLLOW_UP_RE = /^(and|why|how|what about|explain|continue|go on|elaborate|more|yes|ok|okay|sure)[\s:,.]/i;
 
@@ -392,31 +487,43 @@ export function classifyAutoRequest(
     }
   }
 
-  const codingScore = countMatches(CODING_SIGNALS, text);
-  if (codingScore >= 1) {
-    // A bare "code" mention inside a math proof etc. still routes
-    // coding only when coding signals are present; ties go to coding
-    // because code-shaped input (fences/braces) is unambiguous.
+  const suffix = usedContext ? "-follow-up-context" : "";
+
+  if (
+    countMatches(STRONG_CODING_SIGNALS, text) >= 1 ||
+    CODING_INTENT.test(text) ||
+    CODING_INTENT_BARE.test(text)
+  ) {
     return {
       category: "coding",
-      reason: usedContext ? "follow-up-coding-context" : "coding-signal",
+      reason: `coding-intent${suffix}`,
       confidence: "high",
     };
   }
 
-  const reasoningScore = countMatches(REASONING_SIGNALS, text);
-  if (reasoningScore >= 1) {
+  if (countMatches(STRONG_REASONING_SIGNALS, text) >= 1) {
     return {
       category: "reasoning",
-      reason: usedContext ? "follow-up-reasoning-context" : "math-logic-signal",
+      reason: `math-logic-signal${suffix}`,
       confidence: "high",
     };
   }
 
-  // Fast only for genuinely simple, short requests. Length is part of
-  // the test: a long "simple-pattern" question is not a fast task.
+  // Fast is judged on the latest turn alone (never inherited context):
+  // single-operation arithmetic and very simple short questions.
+  if (isSimpleArithmetic(trimmed)) {
+    return { category: "fast", reason: "simple-arithmetic", confidence: "high" };
+  }
   if (trimmed.length <= 80 && countMatches(SIMPLE_PATTERNS, trimmed) >= 1) {
     return { category: "fast", reason: "simple-question", confidence: "high" };
+  }
+
+  if (countMatches(REASONING_ARITHMETIC_SIGNALS, text) >= 1) {
+    return {
+      category: "reasoning",
+      reason: `complex-arithmetic${suffix}`,
+      confidence: "high",
+    };
   }
 
   return { category: "general", reason: "default-general", confidence: "low" };

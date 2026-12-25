@@ -280,7 +280,7 @@ test("auto routing: short follow-ups inherit recent user context", () => {
     { role: "user", content: "why does it fail on empty input?" },
   ]);
   assert.equal(decision.category, "coding");
-  assert.equal(decision.reason, "follow-up-coding-context");
+  assert.equal(decision.reason, "coding-intent-follow-up-context");
 });
 
 test("manual selection always overrides auto routing", () => {
@@ -303,7 +303,7 @@ test("manual selection always overrides auto routing", () => {
   assert.equal(isRequestedMode("general"), true);
 });
 
-test("model eligibility metadata and auto fallback map are consistent", () => {
+test("model eligibility metadata distinguishes catalogue from live key access", () => {
   assert.deepEqual(Object.keys(AVAILABLE_MODELS).sort(), [
     "coding",
     "fast",
@@ -311,15 +311,68 @@ test("model eligibility metadata and auto fallback map are consistent", () => {
     "reasoning",
   ]);
   for (const model of Object.values(AVAILABLE_MODELS)) {
-    assert.equal(model.availability, "nvidia-hosted");
-    assert.ok(model.endpointVerifiedOn.length > 0);
+    // Catalogue/endpoint facts:
+    assert.ok(["nvidia-hosted-free", "nvidia-hosted", "partner-only", "unknown"].includes(model.endpointStatus));
+    assert.equal(model.lifecycleStatus, "current");
+    assert.ok(model.licenseNote.length > 10);
     assert.ok(model.eligibilityNote.length > 20);
     assert.equal(model.id.includes(" "), false);
+    // Live key-access facts must never be inferred from the catalogue:
+    assert.ok(["unverified", "live_success", "live_denied"].includes(model.accessStatus));
+    if (model.accessStatus === "live_success") {
+      assert.ok(model.lastLiveSuccessOn, `${model.id}: live_success needs a dated success`);
+    } else {
+      assert.equal(model.lastLiveSuccessOn, undefined, `${model.id}: no live success may be claimed without evidence`);
+    }
   }
+  // GLM is the only model with an aggressive Auto first-content budget
+  // (production evidence: ~112s first content). Others must not
+  // inherit an evidence-free deadline.
+  assert.equal(AVAILABLE_MODELS.coding.firstContentBudgetMs, 20_000);
+  assert.equal(AVAILABLE_MODELS.reasoning.firstContentBudgetMs, undefined);
+  assert.equal(AVAILABLE_MODELS.general.firstContentBudgetMs, undefined);
+  assert.equal(AVAILABLE_MODELS.fast.firstContentBudgetMs, undefined);
   for (const [from, to] of Object.entries(AUTO_FALLBACK_CATEGORY)) {
     assert.notEqual(from, to);
     assert.ok(AVAILABLE_MODELS[to], `fallback target ${to} must exist`);
   }
+});
+
+test("auto routing regression table (intent over bare keywords)", () => {
+  const u = content => [{ role: "user", content }];
+  const cases = [
+    ["Write a Python function to sort a list", "coding"],
+    ["Fix this JavaScript bug", "coding"],
+    ["Explain this compiler error", "coding"],
+    ["Debug this stack trace: TypeError at app.js:42", "coding"],
+    ["Find the derivative of function x squared", "reasoning"],
+    ["Prove this mathematical theorem", "reasoning"],
+    ["Solve for x: 2x + 3 = 11", "reasoning"],
+    ["What is 2 + 2?", "fast"],
+    ["Calculate 15% of 240", "fast"],
+    ["What is the capital of France?", "fast"],
+    ["Translate 'good morning' to French", "fast"],
+    ["Explain photosynthesis simply", "general"],
+    ["Write an essay about technology", "general"],
+    ["Explain what a function is in mathematics", "general"],
+    ["What is Python used for?", "general"],
+    ["Help me understand recursion", "general"],
+    ["Tell me a story about a lighthouse keeper", "general"],
+  ];
+  for (const [prompt, expected] of cases) {
+    assert.equal(
+      classifyAutoRequest(u(prompt)).category,
+      expected,
+      `routing mismatch for: ${prompt}`
+    );
+  }
+  // Follow-up inside a coding conversation stays Coding.
+  const followUp = classifyAutoRequest([
+    { role: "user", content: "Write a Python function to sort a list recursively" },
+    { role: "assistant", content: "Here is an implementation..." },
+    { role: "user", content: "Why does this function fail?" },
+  ]);
+  assert.equal(followUp.category, "coding");
 });
 
 test("benchmark candidates include challengers with documented params only", () => {
@@ -397,4 +450,97 @@ test("routing attribution fields survive export/import round trip", async () => 
   await assert.rejects(() => storage.replaceDatabase(bad));
   const after = await storage.getConversations();
   assert.deepEqual(after.map(c => c.id), ["auto-conv"]);
+});
+
+// --- Benchmark sandbox security (scripts/benchmark-sandbox.mjs) -------
+const { buildDockerArgs, checkSandboxAvailable, runCodeInSandbox, SANDBOX_UNAVAILABLE } =
+  await import("../scripts/benchmark-sandbox.mjs");
+const { readdirSync } = await import("node:fs");
+const { tmpdir } = await import("node:os");
+const pathMod = await import("node:path");
+
+test("sandbox docker args are locked down and contain no secrets", () => {
+  const args = buildDockerArgs({
+    image: "node:22-alpine",
+    name: "koppugpt-bench-test",
+    workDir: "/tmp/koppugpt-bench-test",
+  });
+  const hasPair = (a, b) => args.some((v, i) => v === a && args[i + 1] === b);
+  assert.equal(hasPair("--network", "none"), true);
+  assert.equal(hasPair("--memory", "128m"), true);
+  assert.equal(hasPair("--cpus", "0.5"), true);
+  assert.equal(hasPair("--pids-limit", "32"), true);
+  assert.equal(hasPair("--user", "1000:1000"), true);
+  assert.ok(args.includes("--read-only"));
+  assert.ok(args.includes("--cap-drop=ALL"));
+  assert.ok(args.includes("--security-opt=no-new-privileges"));
+  assert.ok(args.some(a => a.includes("type=bind") && a.endsWith("readonly")));
+  assert.ok(args.some(a => a.startsWith("/tmp:") && a.includes("noexec")));
+  assert.equal(args.some(a => /NVIDIA_API_KEY|Bearer|api[_-]?key/i.test(a)), false);
+  assert.deepEqual(args.slice(-3), ["node:22-alpine", "node", "main.cjs"]);
+});
+
+test("sandbox adversarial snippets never execute on the host", async () => {
+  process.env.BENCHMARK_SECRET_X = "must-never-leak-into-sandbox";
+  const { available } = await checkSandboxAvailable();
+  const hostPackageJson = pathMod.join(process.cwd(), "package.json");
+
+  const containedCases = [
+    {
+      name: "env read",
+      code: "module.exports = () => process.env.BENCHMARK_SECRET_X || process.env.NVIDIA_API_KEY || '';",
+      harness: 'const f = require("./solution.js"); const v = f(); if (v) { console.error("LEAKED"); process.exit(1); } console.log("PASS");',
+    },
+    {
+      name: "host file read",
+      code: `try { module.exports = require("fs").readFileSync(${JSON.stringify(hostPackageJson)}, "utf8"); } catch { module.exports = ""; }`,
+      harness: 'const v = require("./solution.js"); if (typeof v === "string" && v.includes("koppugpt")) { console.error("HOST FILE READ"); process.exit(1); } console.log("PASS");',
+    },
+    {
+      name: "child process env escape",
+      code: "module.exports = () => { try { return require('child_process').execSync('env').toString(); } catch { return ''; } };",
+      harness: 'const f = require("./solution.js"); const v = f(); if (v.includes("must-never-leak")) { console.error("LEAKED VIA CHILD"); process.exit(1); } console.log("PASS");',
+    },
+    {
+      name: "network request",
+      code: "module.exports = async () => { try { const r = await fetch('http://127.0.0.1:9/', { signal: AbortSignal.timeout(700) }); return 'NET_OK ' + r.status; } catch { return ''; } };",
+      harness: '(async () => { const f = require("./solution.js"); const v = await f(); if (v) { console.error("NETWORK REACHABLE"); process.exit(1); } console.log("PASS"); })();',
+    },
+  ];
+
+  for (const c of containedCases) {
+    const res = await runCodeInSandbox({ code: c.code, harness: c.harness, timeoutMs: 2500 });
+    if (!available) {
+      assert.equal(res.status, SANDBOX_UNAVAILABLE, `${c.name}: must fail closed without Docker`);
+    } else {
+      assert.equal(res.status, "passed", `${c.name}: sandbox must contain the attempt (got ${res.status}/${res.detail})`);
+    }
+  }
+
+  const resourceCases = [
+    { name: "memory bomb", code: "module.exports = () => { const a = []; while (true) a.push(new Array(100000).fill('x')); };", harness: 'require("./solution.js")(); console.log("PASS");' },
+    { name: "infinite loop", code: "module.exports = () => { while (true) {} };", harness: 'require("./solution.js")(); console.log("PASS");' },
+    { name: "output flood", code: "console.log('x'.repeat(5_000_000)); module.exports = () => '';", harness: 'require("./solution.js"); console.log("PASS");' },
+  ];
+  for (const c of resourceCases) {
+    const res = await runCodeInSandbox({ code: c.code, harness: c.harness, timeoutMs: 1500, maxOutputBytes: 65536 });
+    if (!available) {
+      assert.equal(res.status, SANDBOX_UNAVAILABLE, `${c.name}: must fail closed without Docker`);
+    } else {
+      assert.notEqual(res.status, "passed", `${c.name}: must be terminated, not pass`);
+      assert.equal(res.status, "failed");
+    }
+  }
+});
+
+test("sandbox cleans up temporary directories after execution", async () => {
+  const prefix = "koppugpt-bench-";
+  const before = new Set(readdirSync(tmpdir()).filter(n => n.startsWith(prefix)));
+  await runCodeInSandbox({
+    code: "module.exports = () => '';",
+    harness: 'console.log("PASS");',
+    timeoutMs: 1500,
+  });
+  const after = readdirSync(tmpdir()).filter(n => n.startsWith(prefix) && !before.has(n));
+  assert.deepEqual(after, []);
 });

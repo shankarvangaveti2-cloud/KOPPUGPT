@@ -6,24 +6,41 @@
 // and objectively checked correctness - including executing generated
 // code against tests for the coding prompts).
 //
+// SECURITY: model-generated code is executed ONLY inside the locked
+// down Docker sandbox in ./benchmark-sandbox.mjs (no network, empty
+// environment, read-only, resource limits). If Docker/the pinned
+// image is unavailable, code checks are reported as
+// "not_executed_sandbox_unavailable" - never run on the host and
+// never counted as model failures.
+//
 // Usage:
 //   NVIDIA_API_KEY=... npm run benchmark -- --dry-run          # plan only, no network/key needed
-//   NVIDIA_API_KEY=... npm run benchmark                        # all candidates, 1 rep
-//   NVIDIA_API_KEY=... npm run benchmark -- --reps 3 --models production
+//   NVIDIA_API_KEY=... npm run benchmark                        # all candidates, 1 rep (exploratory!)
+//   NVIDIA_API_KEY=... npm run benchmark -- --reps 5 --models production
 //   NVIDIA_API_KEY=... npm run benchmark -- --glm-effort low   # GLM reasoning A/B
 //
 // The key is read from the environment only, sent only as the
-// Authorization header, and never written to the report or logs.
-// Prompts are fixed synthetic benchmarks - never real user data.
-// This tool talks to NVIDIA directly (not via /api/chat), so run it
-// sparingly: candidates x prompts x reps requests, sequentially.
+// Authorization header to the chat endpoint, never passed to the
+// sandbox, and never written to the report or logs. Prompts are fixed
+// synthetic benchmarks - never real user data. This tool talks to
+// NVIDIA directly (not via /api/chat), so run it sparingly:
+// candidates x prompts x reps requests, sequentially.
+//
+// Confidence: 1 rep per prompt is EXPLORATORY. Promotion-grade
+// evidence needs >=5 successful repetitions per prompt in the
+// category (see categoryStats.confidence in the report). Rankings
+// are per-category (Coding/Reasoning/General/Fast); cross-category
+// numbers are retained so weaknesses stay visible. Quality numbers
+// are objective/instruction/code-test pass rates - subjective answer
+// quality always requires human review.
 
-import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { writeFileSync } from "node:fs";
 
 import { BENCHMARK_CANDIDATES } from "../lib/ai/models.ts";
+import {
+  SANDBOX_UNAVAILABLE,
+  runCodeInSandbox,
+} from "./benchmark-sandbox.mjs";
 
 const SYSTEM = {
   role: "system",
@@ -31,9 +48,13 @@ const SYSTEM = {
     "You are a helpful assistant. Follow formatting instructions exactly.",
 };
 
+const hasCodeBlock = text => /```(?:js|javascript)?\s*\n[\s\S]*?```/i.test(text);
+const wordCount = text => text.trim().split(/\s+/).filter(Boolean).length;
+
 // --- Prompt suite -------------------------------------------------------
-// Each prompt has a programmatic correctness check. Coding prompts are
-// additionally executed against hidden tests (unless --no-execute-code).
+// `check` = objective correctness; `instruction` = formatting/
+// instruction-following only. Both are simple proxies - they are NOT
+// a comprehensive quality evaluation.
 const PROMPTS = [
   {
     id: "simple-conversation",
@@ -46,6 +67,7 @@ const PROMPTS = [
       },
     ],
     check: text => /canberra/i.test(text),
+    instruction: text => wordCount(text) <= 30,
   },
   {
     id: "general-explanation",
@@ -61,6 +83,8 @@ const PROMPTS = [
       text.length >= 80 &&
       /(plant|leaf|leaves)/i.test(text) &&
       /(sunlight|sun|energy)/i.test(text),
+    instruction: text =>
+      text.split(/[.!?]+/).filter(s => s.trim()).length <= 4,
   },
   {
     id: "coding-function",
@@ -72,8 +96,8 @@ const PROMPTS = [
           "Write JavaScript. Return ONLY a fenced js code block. Implement debounce(fn, ms): it must delay calling fn until ms milliseconds have passed since the last call, and preserve arguments. Export it with: module.exports = debounce;",
       },
     ],
+    instruction: hasCodeBlock,
     execute: {
-      exportHint: "debounce",
       harness: `
 const debounce = require("./solution.js");
 let calls = 0; let lastArg = null;
@@ -96,8 +120,8 @@ setTimeout(() => {
           "The JavaScript below is buggy - sumArray should return the sum of the numbers but returns the wrong value. Return ONLY a fenced js code block with the corrected function, exported with: module.exports = sumArray;\n\nfunction sumArray(a) {\n  let t = 0;\n  for (let i = 0; i < a.length; i++) {\n    t = a[i];\n  }\n  return t;\n}",
       },
     ],
+    instruction: hasCodeBlock,
     execute: {
-      exportHint: "sumArray",
       harness: `
 const sumArray = require("./solution.js");
 const assert = (c, m) => { if (!c) { console.error(m); process.exit(1); } };
@@ -119,8 +143,8 @@ console.log("PASS");
           "Write JavaScript. Return ONLY a fenced js code block. Implement mergeIntervals(intervals): given an array of [start, end] pairs, return a new array with overlapping intervals merged (touching intervals merge too). Export it with: module.exports = mergeIntervals;",
       },
     ],
+    instruction: hasCodeBlock,
     execute: {
-      exportHint: "mergeIntervals",
       harness: `
 const f = require("./solution.js");
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -143,18 +167,18 @@ console.log("PASS");
           "Write JavaScript. Return ONLY a fenced js code block. Implement an LRUCache class: constructor(capacity), get(key) returns the value or -1 and marks the key most-recently-used, put(key, value) inserts/updates and evicts the least-recently-used key when over capacity. Export it with: module.exports = LRUCache;",
       },
     ],
+    instruction: hasCodeBlock,
     execute: {
-      exportHint: "LRUCache",
       harness: `
 const LRUCache = require("./solution.js");
 const assert = (c, m) => { if (!c) { console.error(m); process.exit(1); } };
 const c = new LRUCache(2);
 c.put(1, 10); c.put(2, 20);
 assert(c.get(1) === 10, "get1");
-c.put(3, 30); // evicts key 2
+c.put(3, 30);
 assert(c.get(2) === -1, "evict2");
 assert(c.get(3) === 30, "get3");
-c.put(4, 40); // evicts key 1
+c.put(4, 40);
 assert(c.get(1) === -1, "evict1");
 assert(c.get(3) === 30 && c.get(4) === 40, "final");
 console.log("PASS");
@@ -172,6 +196,7 @@ console.log("PASS");
       },
     ],
     check: text => /151(\.20)?/.test(text),
+    instruction: text => /\d/.test(text) && text.length <= 600,
   },
   {
     id: "multi-step-logic",
@@ -184,6 +209,7 @@ console.log("PASS");
       },
     ],
     check: text => /\bbox\s*a\b/i.test(text) || /^a\b/i.test(text.trim()),
+    instruction: text => /\bbox\s*[abc]\b/i.test(text),
   },
   {
     id: "long-context",
@@ -196,6 +222,7 @@ console.log("PASS");
       { role: "user", content: "Thanks. Now: what is my project codename? Answer with just the codename." },
     ],
     check: text => text.includes("Harbor-4721"),
+    instruction: text => wordCount(text) <= 6,
   },
   {
     id: "summarization",
@@ -208,12 +235,12 @@ console.log("PASS");
       },
     ],
     check: text => {
-      const words = text.trim().split(/\s+/).filter(Boolean).length;
       const hits = ["bee", "pollinat", "declin", "crop", "food"].filter(k =>
         text.toLowerCase().includes(k)
       ).length;
-      return words <= 35 && hits >= 2;
+      return wordCount(text) <= 35 && hits >= 2;
     },
+    instruction: text => wordCount(text) <= 25,
   },
 ];
 
@@ -236,7 +263,7 @@ function parseArgs(argv) {
     if (a === "--dry-run") args.dryRun = true;
     else if (a === "--models") args.models = next();
     else if (a === "--prompts") args.prompts = next();
-    else if (a === "--reps") args.reps = Math.max(1, Math.min(5, parseInt(next(), 10) || 1));
+    else if (a === "--reps") args.reps = Math.max(1, Math.min(10, parseInt(next(), 10) || 1));
     else if (a === "--warmup") args.warmup = Math.max(0, parseInt(next(), 10) || 0);
     else if (a === "--timeout-ms") args.timeoutMs = Math.max(1000, parseInt(next(), 10) || 120_000);
     else if (a === "--output") args.output = next();
@@ -261,7 +288,6 @@ function selectCandidates(spec, glmEffort) {
       return found;
     });
   }
-  // GLM reasoning-effort A/B (only documented values low/high/max).
   const out = [];
   for (const c of pool) {
     if (c.id === "z-ai/glm-5.3-flash" && ["low", "high", "both"].includes(glmEffort)) {
@@ -307,31 +333,26 @@ function extractCode(text) {
   return m ? m[1] : null;
 }
 
-function executeSnippet(code, harness) {
-  return new Promise(resolve => {
-    const dir = mkdtempSync(path.join(tmpdir(), "koppugpt-bench-"));
-    try {
-      writeFileSync(path.join(dir, "solution.js"), code);
-      writeFileSync(path.join(dir, "main.cjs"), harness);
-      const child = spawn(process.execPath, ["main.cjs"], { cwd: dir, timeout: 5000 });
-      let out = "";
-      child.stdout.on("data", d => (out += d));
-      child.stderr.on("data", d => (out += d));
-      child.on("error", () => resolve({ passed: false, detail: "spawn_error" }));
-      child.on("close", codeNum => {
-        resolve({
-          passed: codeNum === 0 && out.includes("PASS"),
-          detail: codeNum === 0 ? "tests_passed" : `exit_${codeNum}`,
-        });
-      });
-    } catch {
-      resolve({ passed: false, detail: "harness_error" });
-    } finally {
-      // Best-effort cleanup after spawn settles via close handler timing;
-      // temp dirs are tiny and in the OS temp area.
-      setTimeout(() => rmSync(dir, { recursive: true, force: true }), 100);
-    }
-  });
+// Tracks sandbox outcomes across the run for the report header.
+const codeExecutionSummary = { attempted: 0, passed: 0, failed: 0, unavailable: 0 };
+
+async function scoreCodePrompt(code, harness) {
+  codeExecutionSummary.attempted += 1;
+  // Host execution is never used as a fallback (see sandbox module).
+  const res = await runCodeInSandbox({ code, harness }).catch(() => ({
+    status: SANDBOX_UNAVAILABLE,
+    detail: "sandbox_error",
+  }));
+  if (res.status === SANDBOX_UNAVAILABLE) {
+    codeExecutionSummary.unavailable += 1;
+    return { codeStatus: SANDBOX_UNAVAILABLE, codeDetail: res.detail, score: null, objectivePassed: null };
+  }
+  if (res.status === "passed") {
+    codeExecutionSummary.passed += 1;
+    return { codeStatus: "passed", codeDetail: res.detail, score: 1, objectivePassed: true };
+  }
+  codeExecutionSummary.failed += 1;
+  return { codeStatus: "failed", codeDetail: res.detail, score: 0, objectivePassed: false };
 }
 
 // --- One streaming request ------------------------------------------------
@@ -388,7 +409,6 @@ async function runRequest({ baseURL, apiKey, candidate, prompt, timeoutMs, execu
     }
 
     let text = "";
-    let reasoningChars = 0;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -412,7 +432,6 @@ async function runRequest({ baseURL, apiKey, candidate, prompt, timeoutMs, execu
           }
           if (typeof delta?.reasoning_content === "string" && delta.reasoning_content) {
             if (result.firstReasoningMs === null) result.firstReasoningMs = Date.now() - startedAt;
-            reasoningChars += delta.reasoning_content.length;
           }
           if (typeof event?.usage?.completion_tokens === "number") result.completionTokens = event.usage.completion_tokens;
           if (typeof event?.usage?.prompt_tokens === "number") result.promptTokens = event.usage.prompt_tokens;
@@ -427,25 +446,34 @@ async function runRequest({ baseURL, apiKey, candidate, prompt, timeoutMs, execu
     result.outputChars = text.length;
     result.answerExcerpt = text.slice(0, 300);
 
-    // Correctness: text checks, and code execution where configured.
-    if (prompt.execute && executeCode) {
-      const code = extractCode(text);
-      if (!code) {
-        result.correctness = { passed: false, score: 0, executed: false, detail: "no_code_block" };
-      } else {
-        const exec = await executeSnippet(code, prompt.execute.harness);
+    if (prompt.execute) {
+      const instructionPassed = prompt.instruction ? prompt.instruction(text) : null;
+      if (!executeCode) {
         result.correctness = {
-          passed: exec.passed,
-          score: exec.passed ? 1 : 0,
-          executed: true,
-          detail: exec.detail,
+          score: null, objectivePassed: null, instructionPassed,
+          codeStatus: "not_executed_disabled", codeDetail: "--no-execute-code",
         };
+      } else {
+        const code = extractCode(text);
+        if (!code) {
+          result.correctness = {
+            score: 0, objectivePassed: false, instructionPassed,
+            codeStatus: "failed", codeDetail: "no_code_block",
+          };
+        } else {
+          const scored = await scoreCodePrompt(code, prompt.execute.harness);
+          result.correctness = { ...scored, instructionPassed };
+        }
       }
-    } else if (prompt.check) {
-      const passed = prompt.check(text);
-      result.correctness = { passed, score: passed ? 1 : 0, executed: false };
+    } else {
+      const objectivePassed = prompt.check ? prompt.check(text) : null;
+      result.correctness = {
+        score: objectivePassed === null ? null : objectivePassed ? 1 : 0,
+        objectivePassed,
+        instructionPassed: prompt.instruction ? prompt.instruction(text) : null,
+        codeStatus: "not_applicable",
+      };
     }
-    void reasoningChars;
     return result;
   } catch (error) {
     result.totalMs = Date.now() - startedAt;
@@ -457,22 +485,92 @@ async function runRequest({ baseURL, apiKey, candidate, prompt, timeoutMs, execu
   }
 }
 
-function aggregateCandidate(candidate, runs) {
+function rate(numerator, denominator) {
+  return denominator > 0 ? numerator / denominator : null;
+}
+
+function aggregateCandidate(candidate, runs, prompts) {
   const okRuns = runs.filter(r => r.ok);
   const nums = key => okRuns.map(r => r[key]).filter(v => typeof v === "number").sort((a, b) => a - b);
   const headers = nums("headersMs");
   const firstContent = nums("firstContentMs");
+  const firstReasoning = nums("firstReasoningMs");
   const total = nums("totalMs");
-  const throughputs = okRuns.map(r => {
-    const genMs = r.totalMs !== null && r.firstContentMs !== null ? r.totalMs - r.firstContentMs : r.totalMs;
-    if (!genMs || genMs <= 0) return null;
-    if (typeof r.completionTokens === "number") return r.completionTokens / (genMs / 1000);
-    return r.outputChars / (genMs / 1000);
-  }).filter(v => typeof v === "number");
-  const scored = runs.filter(r => r.correctness);
-  const quality = scored.length
-    ? scored.reduce((sum, r) => sum + r.correctness.score, 0) / scored.length
-    : null;
+
+  const genMs = r =>
+    r.totalMs !== null && r.firstContentMs !== null
+      ? r.totalMs - r.firstContentMs
+      : r.totalMs;
+  // Token and character throughput are kept strictly separate:
+  // chars/sec from one model is never compared to tokens/sec from another.
+  const tokenThroughput = okRuns
+    .filter(r => typeof r.completionTokens === "number" && genMs(r) > 0)
+    .map(r => r.completionTokens / (genMs(r) / 1000));
+  const charThroughput = okRuns
+    .filter(r => genMs(r) > 0)
+    .map(r => r.outputChars / (genMs(r) / 1000));
+
+  const promptStats = prompts.map(prompt => {
+    const prs = runs.filter(r => r.promptId === prompt.id);
+    const pok = prs.filter(r => r.ok);
+    const scored = prs.filter(r => r.correctness);
+    return {
+      promptId: prompt.id,
+      intended: prompt.intended,
+      attempts: prs.length,
+      successes: pok.length,
+      timedOut: prs.filter(r => r.errorKind === "timeout").length,
+      errors: prs.filter(r => !r.ok && r.errorKind !== "timeout").length,
+      objectiveCorrect: scored.filter(r => r.correctness.objectivePassed === true).length,
+      objectiveScored: scored.filter(r => r.correctness.objectivePassed !== null).length,
+      instructionCorrect: scored.filter(r => r.correctness.instructionPassed === true).length,
+      instructionScored: scored.filter(r => r.correctness.instructionPassed !== null).length,
+      codePassed: scored.filter(r => r.correctness.codeStatus === "passed").length,
+      codeExecuted: scored.filter(r =>
+        ["passed", "failed"].includes(r.correctness.codeStatus)
+      ).length,
+      codeNotExecuted: scored.filter(r =>
+        r.correctness.codeStatus === SANDBOX_UNAVAILABLE ||
+        r.correctness.codeStatus === "not_executed_disabled"
+      ).length,
+      medianFirstContentMs: median(pok.map(r => r.firstContentMs).filter(v => typeof v === "number")),
+      medianTotalMs: median(pok.map(r => r.totalMs).filter(v => typeof v === "number")),
+    };
+  });
+
+  const categories = [...new Set(prompts.map(p => p.intended))];
+  const categoryStats = {};
+  for (const cat of categories) {
+    const stats = promptStats.filter(p => p.intended === cat);
+    const minSuccessfulReps = stats.length ? Math.min(...stats.map(p => p.successes)) : 0;
+    categoryStats[cat] = {
+      attempts: stats.reduce((s, p) => s + p.attempts, 0),
+      successes: stats.reduce((s, p) => s + p.successes, 0),
+      promptsCovered: stats.length,
+      minSuccessfulRepsPerPrompt: minSuccessfulReps,
+      // Promotion-grade evidence requires repeated successful runs of
+      // EACH prompt in the category, not a pile of one-off tasks.
+      confidence:
+        minSuccessfulReps >= 5
+          ? "sufficient"
+          : minSuccessfulReps >= 3
+            ? "moderate"
+            : "exploratory",
+    };
+  }
+
+  const scoredRuns = runs.filter(r => r.correctness && r.correctness.score !== null);
+  const objectiveScored = runs.filter(r => r.correctness?.objectivePassed !== null && r.correctness?.objectivePassed !== undefined);
+  const instructionScored = runs.filter(r => r.correctness?.instructionPassed !== null && r.correctness?.instructionPassed !== undefined);
+  const codeExecutedRuns = runs.filter(r =>
+    ["passed", "failed"].includes(r.correctness?.codeStatus ?? "")
+  );
+
+  const errorBreakdown = {};
+  for (const r of runs) {
+    if (!r.ok && r.errorKind) errorBreakdown[r.errorKind] = (errorBreakdown[r.errorKind] ?? 0) + 1;
+  }
+
   return {
     id: candidate.id,
     label: candidate.label,
@@ -480,59 +578,114 @@ function aggregateCandidate(candidate, runs) {
     intendedCategory: candidate.intendedCategory,
     params: candidate.params,
     note: candidate.note,
+    endpointStatus: candidate.endpointStatus,
+    lifecycleStatus: candidate.lifecycleStatus,
+    accessStatus: candidate.accessStatus,
+    accessibility:
+      okRuns.length > 0
+        ? "accessible_observed"
+        : errorBreakdown.http_404
+          ? "inaccessible_or_unavailable_404"
+          : "no_successful_response",
     requests: runs.length,
     successes: okRuns.length,
     successRate: runs.length ? okRuns.length / runs.length : 0,
     timeoutRate: runs.filter(r => r.errorKind === "timeout").length / Math.max(1, runs.length),
     errorRate: runs.filter(r => !r.ok && r.errorKind !== "timeout").length / Math.max(1, runs.length),
-    quality,
+    errorBreakdown,
+    // Separate quality dimensions (subjective quality still needs humans).
+    objectivePassRate: rate(
+      objectiveScored.filter(r => r.correctness.objectivePassed).length,
+      objectiveScored.length
+    ),
+    instructionPassRate: rate(
+      instructionScored.filter(r => r.correctness.instructionPassed).length,
+      instructionScored.length
+    ),
+    codeTestPassRate: rate(
+      codeExecutedRuns.filter(r => r.correctness.codeStatus === "passed").length,
+      codeExecutedRuns.length
+    ),
+    codeExecutedCount: codeExecutedRuns.length,
+    codeNotExecutedCount: runs.filter(r =>
+      r.correctness?.codeStatus === SANDBOX_UNAVAILABLE ||
+      r.correctness?.codeStatus === "not_executed_disabled"
+    ).length,
+    // Proxy used only inside per-category ranking; not "quality" in general.
+    objectiveCorrectnessProxy: scoredRuns.length
+      ? scoredRuns.reduce((s, r) => s + r.correctness.score, 0) / scoredRuns.length
+      : null,
     headersMs: { p50: percentile(headers, 50), p90: percentile(headers, 90), p95: percentile(headers, 95) },
+    firstChunkMs: { p50: percentile(nums("firstChunkMs"), 50) },
     firstContentMs: { p50: percentile(firstContent, 50), p90: percentile(firstContent, 90), p95: percentile(firstContent, 95) },
+    firstReasoningMs: { p50: percentile(firstReasoning, 50) },
     totalMs: { p50: percentile(total, 50), p90: percentile(total, 90), p95: percentile(total, 95) },
-    medianThroughputPerSec: median(throughputs),
+    tokenThroughputMedianPerSec: median(tokenThroughput),
+    charThroughputMedianPerSec: median(charThroughput),
+    promptStats,
+    categoryStats,
     runs,
   };
 }
 
-// Weighted score per the overhaul criteria:
-// quality 35%, first-content latency 25%, total time 15%,
-// reliability 15%, throughput 10%. Latency/throughput are scored
-// relative to the best candidate in the run (1.0 = best observed).
-function rankCandidates(aggregates) {
-  const bestFirst = Math.min(...aggregates.map(a => a.firstContentMs.p50 ?? Infinity).filter(Number.isFinite), Infinity);
-  const bestTotal = Math.min(...aggregates.map(a => a.totalMs.p50 ?? Infinity).filter(Number.isFinite), Infinity);
-  const bestThroughput = Math.max(...aggregates.map(a => a.medianThroughputPerSec ?? 0), 0);
-  const ratio = (best, value) =>
-    value === null || !Number.isFinite(value) || !Number.isFinite(best) ? 0 : Math.min(1, best / value);
-  return aggregates
-    .map(a => {
-      const firstScore = ratio(bestFirst, a.firstContentMs.p50);
-      const totalScore = ratio(bestTotal, a.totalMs.p50);
-      const throughputScore = bestThroughput > 0 && a.medianThroughputPerSec
-        ? Math.min(1, a.medianThroughputPerSec / bestThroughput)
-        : 0;
-      const score =
-        0.35 * (a.quality ?? 0) +
-        0.25 * firstScore +
-        0.15 * totalScore +
-        0.15 * a.successRate +
-        0.1 * throughputScore;
-      return {
-        id: a.id,
-        label: a.label,
-        score: Number(score.toFixed(4)),
-        components: {
-          quality: a.quality,
-          firstContentScore: Number(firstScore.toFixed(4)),
-          totalScore: Number(totalScore.toFixed(4)),
-          reliability: a.successRate,
-          throughputScore: Number(throughputScore.toFixed(4)),
-        },
-        sampleSize: a.requests,
-        lowConfidence: a.requests < 10,
-      };
-    })
-    .sort((x, y) => y.score - x.score);
+// Separate rankings per category. Candidates compete only within their
+// intended category; throughput uses ONE consistent unit for the whole
+// group (tokens if every candidate reported usage, else characters).
+function rankByCategory(aggregates) {
+  const groups = {};
+  for (const a of aggregates) {
+    (groups[a.intendedCategory] ??= []).push(a);
+  }
+  const rankings = {};
+  for (const [cat, members] of Object.entries(groups)) {
+    const useTokens = members.every(a => a.tokenThroughputMedianPerSec !== null);
+    const throughputOf = a =>
+      useTokens ? a.tokenThroughputMedianPerSec : a.charThroughputMedianPerSec;
+    const bestFirst = Math.min(...members.map(a => a.firstContentMs.p50 ?? Infinity).filter(Number.isFinite), Infinity);
+    const bestTotal = Math.min(...members.map(a => a.totalMs.p50 ?? Infinity).filter(Number.isFinite), Infinity);
+    const bestThroughput = Math.max(...members.map(a => throughputOf(a) ?? 0), 0);
+    const ratio = (best, value) =>
+      value === null || value === undefined || !Number.isFinite(value) || !Number.isFinite(best)
+        ? 0
+        : Math.min(1, best / value);
+    rankings[cat] = members
+      .map(a => {
+        const firstScore = ratio(bestFirst, a.firstContentMs.p50);
+        const totalScore = ratio(bestTotal, a.totalMs.p50);
+        const tp = throughputOf(a);
+        const throughputScore =
+          bestThroughput > 0 && tp ? Math.min(1, tp / bestThroughput) : 0;
+        const score =
+          0.35 * (a.objectiveCorrectnessProxy ?? 0) +
+          0.25 * firstScore +
+          0.15 * totalScore +
+          0.15 * a.successRate +
+          0.1 * throughputScore;
+        return {
+          id: a.id,
+          label: a.label,
+          score: Number(score.toFixed(4)),
+          components: {
+            objectiveCorrectnessProxy: a.objectiveCorrectnessProxy,
+            objectivePassRate: a.objectivePassRate,
+            codeTestPassRate: a.codeTestPassRate,
+            instructionPassRate: a.instructionPassRate,
+            firstContentScore: Number(firstScore.toFixed(4)),
+            totalScore: Number(totalScore.toFixed(4)),
+            reliability: a.successRate,
+            throughputScore: Number(throughputScore.toFixed(4)),
+            throughputUnit: useTokens ? "tokens/sec" : "chars/sec",
+          },
+          categoryConfidence: a.categoryStats[cat]?.confidence ?? "exploratory",
+          promotionGrade: (a.categoryStats[cat]?.confidence ?? "") === "sufficient",
+          sampleSize: a.requests,
+          subjectQualityNote:
+            "Proxy checks only; subjective quality requires human review.",
+        };
+      })
+      .sort((x, y) => y.score - x.score);
+  }
+  return rankings;
 }
 
 // --- Main ------------------------------------------------------------------
@@ -545,6 +698,8 @@ async function main() {
   const candidates = selectCandidates(args.models, args.glmEffort);
   const prompts = selectPrompts(args.prompts);
   const baseURL = (process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1").replace(/\/$/, "");
+  const isLiveNvidia = /integrate\.api\.nvidia\.com/.test(baseURL);
+  const runKind = isLiveNvidia ? "live_nvidia" : "local_mock";
 
   const planRequests =
     candidates.length * (args.warmup + prompts.length * args.reps);
@@ -553,7 +708,10 @@ async function main() {
     for (const c of candidates) console.log(`  - ${c.id} [${c.status}] params=${JSON.stringify(c.params)}`);
     console.log(`  prompts: ${prompts.map(p => p.id).join(", ")}`);
     console.log(`  warmup/candidate: ${args.warmup}, reps: ${args.reps}, timeout: ${args.timeoutMs}ms, executeCode: ${args.executeCode}`);
+    console.log(`  code execution: Docker sandbox only (fail-closed if unavailable)`);
     console.log(`  total requests if run live: ${planRequests}`);
+    console.log(`  runKind would be: ${runKind} (base URL ${baseURL})`);
+    console.log(`  NOTE: reps=${args.reps} per prompt is ${args.reps >= 5 ? "promotion-grade" : "EXPLORATORY"}; use --reps 5 for promotion decisions.`);
     return;
   }
 
@@ -561,6 +719,7 @@ async function main() {
   if (!apiKey) {
     const report = {
       status: "not_executed_no_api_key",
+      runKind: "not_executed",
       generatedAt: new Date().toISOString(),
       baseURL,
       plannedCandidates: candidates.map(c => c.id),
@@ -607,16 +766,17 @@ async function main() {
         console.log(
           `${candidate.id} ${prompt.id} rep${rep + 1}: ${run.ok ? "ok" : run.errorKind} ` +
           `firstContent=${run.firstContentMs ?? "-"}ms total=${run.totalMs ?? "-"}ms ` +
-          `correct=${run.correctness ? run.correctness.passed : "n/a"}`
+          `code=${run.correctness?.codeStatus ?? "n/a"}`
         );
       }
     }
-    aggregates.push(aggregateCandidate(candidate, runs));
+    aggregates.push(aggregateCandidate(candidate, runs, prompts));
   }
 
-  const ranking = rankCandidates(aggregates);
+  const rankingsByCategory = rankByCategory(aggregates);
   const report = {
     status: "executed",
+    runKind,
     generatedAt: new Date().toISOString(),
     baseURL,
     config: {
@@ -626,17 +786,46 @@ async function main() {
       executeCode: args.executeCode,
       promptIds: prompts.map(p => p.id),
     },
+    codeExecution: {
+      mode: "docker_sandbox_only",
+      requested: args.executeCode,
+      attempted: codeExecutionSummary.attempted,
+      passed: codeExecutionSummary.passed,
+      failed: codeExecutionSummary.failed,
+      notExecutedSandboxUnavailable: codeExecutionSummary.unavailable,
+      status: !args.executeCode
+        ? "not_executed_disabled"
+        : codeExecutionSummary.attempted === 0
+          ? "no_code_prompts_run"
+          : codeExecutionSummary.unavailable === codeExecutionSummary.attempted
+            ? SANDBOX_UNAVAILABLE
+            : "executed",
+    },
     candidates: aggregates,
-    ranking,
+    rankingsByCategory,
     caveats: [
-      "Scores are relative within this run; lowConfidence=true when requests < 10.",
-      "Free/hosted endpoint availability and rate limits vary by model and time; re-run before promoting a challenger.",
+      "runKind distinguishes live_nvidia from local_mock; mock results are harness checks, not NVIDIA measurements.",
+      "Quality = objective/instruction/code-test pass rates (proxies). Subjective quality requires human review; do not promote on proxy scores alone.",
+      "Confidence is per prompt/category: 'sufficient' needs >=5 successful reps of EVERY prompt in the category. Default --reps 1 is exploratory.",
+      "Rankings are within-category only; token vs char throughput are never mixed (see components.throughputUnit).",
+      "Free/hosted endpoint availability and rate limits vary by model and time; catalogue status does not prove this key's access (see accessStatus/accessibility).",
+      "Code correctness requires the Docker sandbox; when it is unavailable checks are not_executed_sandbox_unavailable and excluded from pass rates.",
     ],
   };
   writeFileSync(args.output, JSON.stringify(report, null, 2));
-  console.log(`\nWrote ${args.output}`);
-  for (const r of ranking) {
-    console.log(`rank: ${r.label} score=${r.score} quality=${r.components.quality ?? "n/a"} n=${r.sampleSize}${r.lowConfidence ? " (low confidence)" : ""}`);
+  console.log(`\nWrote ${args.output} (runKind=${runKind})`);
+  if (codeExecutionSummary.unavailable > 0) {
+    console.log(
+      `WARNING: ${codeExecutionSummary.unavailable} code check(s) were ${SANDBOX_UNAVAILABLE} - code correctness was NOT verified.`
+    );
+  }
+  for (const [cat, ranking] of Object.entries(rankingsByCategory)) {
+    for (const r of ranking) {
+      console.log(
+        `rank[${cat}]: ${r.label} score=${r.score} confidence=${r.categoryConfidence} ` +
+        `objective=${r.components.objectivePassRate ?? "n/a"} code=${r.components.codeTestPassRate ?? "n/a"} n=${r.sampleSize}`
+      );
+    }
   }
 }
 
@@ -644,3 +833,4 @@ main().catch(error => {
   console.error(`Benchmark failed: ${error instanceof Error ? error.message : "unknown_error"}`);
   process.exit(1);
 });
+

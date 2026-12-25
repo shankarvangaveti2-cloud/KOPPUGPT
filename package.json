@@ -34,5 +34,8 @@
     "fake-indexeddb": "^6.2.9",
     "tailwindcss": "^4.1.13",
     "typescript": "^5.9.2"
+  },
+  "overrides": {
+    "postcss": "^8.5.35"
   }
 }
