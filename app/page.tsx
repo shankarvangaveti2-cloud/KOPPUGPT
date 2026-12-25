@@ -35,17 +35,12 @@ export default function Home() {
   const visible = useMemo(() => conversations.filter(c => !c.archived && (c.title.toLowerCase().includes(query.toLowerCase()) || c.messages.some(m => m.content.toLowerCase().includes(query.toLowerCase())))), [conversations, query]);
 
   
-  const refresh = useCallback(async () => {
-    try {
-      const [cs, fs] = await Promise.all([
-        getConversations(),
-        getFolders(),
-      ]);
+  const refresh = async () => {
+  const results = await Promise.all([
+    getConversations(),
+    getFolders()
+  ]);
 
-      setConversations(cs);
-      setFolders(fs);
-    } catch (error) {
-      console.error("Failed to load conversations:", error);
-      throw error;
-    }
-  }, []);
+  setConversations(results[0]);
+  setFolders(results[1]);
+};
