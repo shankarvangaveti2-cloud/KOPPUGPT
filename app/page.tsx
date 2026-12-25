@@ -74,9 +74,16 @@ export default function Home() {
     const base: Conversation = active ? { ...active, messages: [...active.messages, userMessage, assistantMessage], updatedAt: now() } : {
       id: uid(), title: content.slice(0, 48) + (content.length > 48 ? "…" : ""), messages: [userMessage, assistantMessage], createdAt: now(), updatedAt: now()
     };
-    setActiveId(base.id); setInput(""); setBusy(true);
-    await persist(base);
-    const controller = new AbortController(); abortRef.current = controller;
+    setActiveId(base.id);
+setInput("");
+setBusy(true);
+
+// Start saving without blocking the API request.
+const savePromise = persist(base).catch(error => {
+  console.error("Conversation save failed:", error);
+});
+
+const controller = new AbortController(); abortRef.current = controller;
     try {
       const history = base.messages.filter(m => m.id !== assistantMessage.id).map(m => ({ role: m.role, content: m.content }));
       const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages: history }), signal: controller.signal });
