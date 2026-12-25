@@ -2,8 +2,16 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "KOPPUGPT — Think beyond answers",
-  description: "A thoughtful AI workspace powered by NVIDIA.",
+  title: "ShankarGPT — Think beyond answers",
+  description:
+    "ShankarGPT is a thoughtful AI workspace powered by NVIDIA, created by Shankar Vangaveti.",
+  openGraph: {
+    title: "ShankarGPT — Think beyond answers",
+    description:
+      "A thoughtful AI workspace powered by NVIDIA, created by Shankar Vangaveti.",
+    siteName: "ShankarGPT",
+    type: "website",
+  },
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

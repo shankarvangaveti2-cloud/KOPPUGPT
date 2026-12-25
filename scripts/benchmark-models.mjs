@@ -1,4 +1,4 @@
-// KOPPUGPT model benchmark utility.
+// ShankarGPT model benchmark utility.
 //
 // Runs identical synthetic prompts against candidate NVIDIA models
 // through the real streaming chat-completions endpoint and writes a

@@ -7,7 +7,7 @@ export type Message = {
   status?: "streaming" | "error";
   // Model attribution for this specific response, never derived from the
   // currently selected mode. Two distinct facts are kept apart:
-  // - modelId/modelName: the model RESOLVED BY THE KOPPUGPT BACKEND for
+  // - modelId/modelName: the model RESOLVED BY THE SHANKARGPT BACKEND for
   //   the requested category (allowlist value from response headers).
   //   This alone does NOT prove NVIDIA served that model.
   // - reportedModelId: the model ACTUALLY REPORTED BY NVIDIA in the

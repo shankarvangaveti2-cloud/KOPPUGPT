@@ -1,4 +1,4 @@
-// KOPPUGPT model categories mapped to NVIDIA model IDs. The IDs and
+// ShankarGPT model categories mapped to NVIDIA model IDs. The IDs and
 // display names below were verified against NVIDIA's model catalog
 // (build.nvidia.com / docs.api.nvidia.com) on 2026-12-25:
 //   moonshotai/kimi-k3.1-pro              "Kimi K3.1 Pro"
@@ -174,15 +174,15 @@ export function resolveModel(category: unknown): ResolvedModel | null {
   return AVAILABLE_MODELS[category];
 }
 
-// Response headers reporting the model resolved by the KOPPUGPT backend
+// Response headers reporting the model resolved by the ShankarGPT backend
 // for a request. Semantics: this is the BACKEND-RESOLVED model for the
 // requested category - it is not, by itself, NVIDIA-confirmed evidence
 // of which model served a stream (that is the upstream-reported model
 // in the stream chunks; see reportedModelId on the client). Values come
 // only from the allowlist above - never from the client, the
 // environment, or the API key.
-export const MODEL_ID_HEADER = "x-koppugpt-model-id";
-export const MODEL_NAME_HEADER = "x-koppugpt-model-name";
+export const MODEL_ID_HEADER = "x-shankargpt-model-id";
+export const MODEL_NAME_HEADER = "x-shankargpt-model-name";
 
 export function modelHeaders(model: ResolvedModel) {
   return {
@@ -226,11 +226,11 @@ export const AUTO_FALLBACK_CATEGORY: Record<
 // model headers report the FINAL backend-resolved model (which may be
 // the fallback model); the remaining headers make the routing and any
 // fallback transparent without claiming NVIDIA served a specific model.
-export const REQUESTED_MODE_HEADER = "x-koppugpt-requested-mode";
-export const CATEGORY_HEADER = "x-koppugpt-category";
-export const AUTO_ROUTED_HEADER = "x-koppugpt-auto-routed";
-export const FALLBACK_USED_HEADER = "x-koppugpt-fallback-used";
-export const FALLBACK_FROM_HEADER = "x-koppugpt-fallback-from-model-id";
+export const REQUESTED_MODE_HEADER = "x-shankargpt-requested-mode";
+export const CATEGORY_HEADER = "x-shankargpt-category";
+export const AUTO_ROUTED_HEADER = "x-shankargpt-auto-routed";
+export const FALLBACK_USED_HEADER = "x-shankargpt-fallback-used";
+export const FALLBACK_FROM_HEADER = "x-shankargpt-fallback-from-model-id";
 
 export interface AttributionContext {
   requestedMode: RequestedMode;

@@ -1,6 +1,8 @@
-# KOPPUGPT — Think beyond answers
+# ShankarGPT — Think beyond answers
 
 A local-first AI assistant powered by NVIDIA inference. No login, no Supabase, no Firebase, and no external conversation database.
+
+**Rebrand note:** ShankarGPT replaces the former KOPPUGPT brand in the UI, page metadata, and assistant identity. Existing user data is untouched by design: the IndexedDB database name (`koppugpt-local`), localStorage keys (`koppugpt-theme`, `koppugpt-model`), `KOPPUGPT_*` environment variables, and internal structured-log names (`koppugpt_chat_timing`, `koppugpt_rate_limit_*`) deliberately keep their previous names for compatibility and operational continuity. The production domain (`koppugpt.vercel.app`) and the GitHub repository name are also unchanged. Version-1 export files created before the rebrand import normally; new exports are downloaded as `shankargpt-export.json`.
 
 ## Requirements
 - Node.js 20.9+ (recommended)
@@ -47,7 +49,7 @@ Output caps are per-category ceilings (reasoning tokens count against them on th
 
 Generation parameters are set explicitly per model in `lib/ai/models.ts` because provider defaults differ: GLM-5.3-Flash defaults to maximum `reasoning_effort` (we request `high`, plus NVIDIA-recommended `clear_thinking`), Kimi defaults to `low` (we request `high` for the Reasoning category and enable `stream_options.include_usage` for token counts), Nemotron's `reasoning_budget` defaults to 16384 (capped at 1024 for the Fast category), and Qwen4 runs its documented `enable_thinking` default unchanged.
 
-There is no environment-variable model setting. **Manual modes never fall back**: if the resolved model is unavailable, the request fails with an error naming that model. **Auto mode has exactly one controlled fallback**: the server buffers the upstream stream until the first *visible* content (`delta.content`; reasoning-only deltas never commit an attempt). If the primary fails before any visible content reaches the client - connection failure, upstream 404/5xx, empty/reasoning-only stream end, or the Auto first-content budget expiring - the buffered attempt is discarded and retried once with the fallback category (`AUTO_FALLBACK_CATEGORY` in `lib/ai/models.ts`). Never for auth failures (401/403), invalid requests, client cancellation, overall-deadline expiry, or upstream 429 (a 429 is an account-wide limit; another model request would just burn provider quota, so the client gets a clear 429). Never after visible content, never in a loop, and both attempts share one 300s overall deadline. The fallback is disclosed in response headers (`x-koppugpt-fallback-used`, `x-koppugpt-fallback-from-model-id`), in the timing logs (`attemptedModelIds`, `fallbackUsed`), and on the message's attribution ("Auto fallback used").
+There is no environment-variable model setting. **Manual modes never fall back**: if the resolved model is unavailable, the request fails with an error naming that model. **Auto mode has exactly one controlled fallback**: the server buffers the upstream stream until the first *visible* content (`delta.content`; reasoning-only deltas never commit an attempt). If the primary fails before any visible content reaches the client - connection failure, upstream 404/5xx, empty/reasoning-only stream end, or the Auto first-content budget expiring - the buffered attempt is discarded and retried once with the fallback category (`AUTO_FALLBACK_CATEGORY` in `lib/ai/models.ts`). Never for auth failures (401/403), invalid requests, client cancellation, overall-deadline expiry, or upstream 429 (a 429 is an account-wide limit; another model request would just burn provider quota, so the client gets a clear 429). Never after visible content, never in a loop, and both attempts share one 300s overall deadline. The fallback is disclosed in response headers (`x-shankargpt-fallback-used`, `x-shankargpt-fallback-from-model-id`), in the timing logs (`attemptedModelIds`, `fallbackUsed`), and on the message's attribution ("Auto fallback used").
 
 Auto also has a **first-visible-content budget**: GLM-5.3-Flash (production first content once took ~112s) gets 20s by default (`firstContentBudgetMs` in `lib/ai/models.ts`, overridable for all Auto models via `KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS`). Models without measured latency evidence (notably the Reasoning model) get no aggressive deadline. Manual mode never uses this budget - an explicit choice keeps the generous phased timeouts.
 
@@ -74,7 +76,7 @@ Without `NVIDIA_API_KEY` the tool writes a `not_executed_no_api_key` report and 
 
 Every response is attributed to the exact model involved, distinguishing two facts:
 
-- **Resolved by KOPPUGPT** — the model the backend selected for the requested category (reported via `x-koppugpt-model-id` / `x-koppugpt-model-name` headers). Alone, this does not prove NVIDIA served that model.
+- **Resolved by ShankarGPT** — the model the backend selected for the requested category (reported via `x-shankargpt-model-id` / `x-shankargpt-model-name` headers). Alone, this does not prove NVIDIA served that model.
 - **Reported by NVIDIA** — the model reported in the upstream stream metadata, when NVIDIA provides it.
 
 The UI shows the display name beside each response's actions; expanding it reveals the full ID(s) and which side reported them. Attribution is stored per message (IndexedDB), so it survives reloads and mode/conversation switches.

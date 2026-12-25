@@ -2,6 +2,8 @@
 import { openDB } from "idb";
 import type { Conversation, Folder, Message } from "@/types/chat";
 
+// Retained verbatim through the ShankarGPT rebrand: renaming the
+// IndexedDB database would orphan every user's saved conversations.
 const DB_NAME = "koppugpt-local";
 const DB_VERSION = 1;
 
