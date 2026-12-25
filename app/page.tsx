@@ -39,7 +39,15 @@ export default function Home() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [model, setModel] = useState<ModelCategory>("general");
-  const [busy, setBusy] = useState(false);
+  // In-flight generation is tracked per conversation, not globally: a
+  // stream running in one conversation must not block sending in another.
+  const [streamingIds, setStreamingIds] =
+    useState<ReadonlySet<string>>(new Set());
+  // The composer is only "busy" (shows Stop instead of Send) while the
+  // conversation currently on screen is generating. In a new or idle
+  // conversation it is immediately usable, even if another conversation
+  // is still streaming in the background.
+  const busy = activeId !== null && streamingIds.has(activeId);
   const [notice, setNotice] = useState("");
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -47,7 +55,23 @@ export default function Home() {
   const [showFolderInput, setShowFolderInput] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
 
-  const abortRef = useRef<AbortController | null>(null);
+  // One AbortController per in-flight conversation (keyed by conversation
+  // id), so stopping or finishing one request can never cancel or clear
+  // the bookkeeping of another conversation's request.
+  const controllersRef = useRef(new Map<string, AbortController>());
+  // Monotonic per-conversation request sequence. Bumped for every new
+  // request (and when a conversation is deleted or data is replaced) so
+  // callbacks from a superseded request can tell they are stale and must
+  // not write their snapshot over newer state or IndexedDB.
+  const requestSeqRef = useRef(new Map<string, number>());
+  // Synchronous mirror of streamingIds. send() guards on this ref rather
+  // than on React state, so rapid repeat sends cannot slip past a stale
+  // closure before the next render.
+  const streamingRef = useRef(new Set<string>());
+  // Latest rendered conversations, used when persisting a finished stream
+  // so fields changed in the UI meanwhile (rename, pin) are not clobbered
+  // by the snapshot captured when the request started.
+  const conversationsRef = useRef<Conversation[]>([]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -99,6 +123,10 @@ export default function Home() {
   }, [refresh]);
 
   useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("koppugpt-theme", theme);
   }, [theme]);
@@ -120,7 +148,49 @@ export default function Home() {
     );
   };
 
+  // Reflect a conversation's streaming state in both the synchronous ref
+  // (send guard) and React state (rendering).
+  const setStreaming = (id: string, on: boolean) => {
+    if (on) streamingRef.current.add(id);
+    else streamingRef.current.delete(id);
+    setStreamingIds(new Set(streamingRef.current));
+  };
+
+  // True only while `controller` is still the latest request for its
+  // conversation. Stale requests must not update state or IndexedDB.
+  const isCurrentRequest = (
+    id: string,
+    seq: number,
+    controller: AbortController
+  ) =>
+    requestSeqRef.current.get(id) === seq &&
+    controllersRef.current.get(id) === controller;
+
+  // Cancel and invalidate any in-flight request for a conversation, e.g.
+  // when it is deleted or all data is replaced. Bumping the sequence
+  // turns the request's completion callbacks into no-ops, so it cannot
+  // resurrect or overwrite the conversation afterwards.
+  const invalidateRequest = (id: string) => {
+    requestSeqRef.current.set(id, (requestSeqRef.current.get(id) ?? 0) + 1);
+    controllersRef.current.get(id)?.abort();
+    controllersRef.current.delete(id);
+    if (streamingRef.current.delete(id)) {
+      setStreamingIds(new Set(streamingRef.current));
+    }
+  };
+
+  const invalidateAllRequests = () => {
+    for (const id of [...controllersRef.current.keys()]) {
+      invalidateRequest(id);
+    }
+  };
+
   const newChat = () => {
+    // Deliberately do not abort anything or reset any streaming state
+    // here: a response still generating for the previous conversation
+    // keeps streaming into that conversation in the background, and this
+    // new conversation is usable immediately because `busy` is derived
+    // from the active conversation only.
     setActiveId(null);
     setInput("");
     setNotice("");
@@ -143,17 +213,28 @@ export default function Home() {
     setShowFolderInput(false);
   };
 
+  // Stop generation for the conversation on screen only; streams running
+  // in other conversations keep going. The streaming flag is cleared by
+  // send()'s finally block once the AbortError has propagated and the
+  // stopped snapshot has been persisted, so a follow-up message cannot
+  // race the stopped request's final write.
   const stop = () => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setBusy(false);
+    if (!activeId) return;
+    controllersRef.current.get(activeId)?.abort();
   };
 
   // Send a message and process the streaming response.
   const send = async (text = input) => {
     const content = text.trim();
 
-    if (!content || busy) return;
+    if (!content) return;
+
+    // Block only re-sending in the same conversation while it is still
+    // generating. A new conversation (activeId === null) or a different
+    // idle conversation is never blocked by another conversation's
+    // in-flight request. Guard on the ref so this holds even before
+    // React has re-rendered the previous send.
+    if (activeId && streamingRef.current.has(activeId)) return;
 
     setNotice("");
 
@@ -192,17 +273,46 @@ export default function Home() {
           updatedAt: now()
         };
 
-    setActiveId(base.id);
+    const conversationId = base.id;
+
+    if (streamingRef.current.has(conversationId)) return;
+
+    const seq = (requestSeqRef.current.get(conversationId) ?? 0) + 1;
+    requestSeqRef.current.set(conversationId, seq);
+
+    const controller = new AbortController();
+    controllersRef.current.set(conversationId, controller);
+    setStreaming(conversationId, true);
+
+    setActiveId(conversationId);
     setInput("");
-    setBusy(true);
 
     // Update the interface immediately without waiting for IndexedDB.
     setConversations(prev =>
       [base, ...prev.filter(c => c.id !== base.id)]
     );
 
-    const controller = new AbortController();
-    abortRef.current = controller;
+    // Partial answer accumulated by this request only. Declared outside
+    // the try block so the stopped/error paths below can use it.
+    let answer = "";
+
+    // Snapshot to persist when this request settles. Conversation fields
+    // come from the latest rendered state (preserving e.g. a rename made
+    // while streaming); the message list is this request's, ending with
+    // its assistant message set to `content`.
+    const snapshot = (
+      assistantContent: string,
+      status?: Message["status"]
+    ): Conversation => ({
+      ...(conversationsRef.current.find(c => c.id === conversationId) ??
+        base),
+      messages: base.messages.map(m =>
+        m.id === assistantMessage.id
+          ? { ...m, content: assistantContent, status }
+          : m
+      ),
+      updatedAt: now()
+    });
 
     try {
       const history = base.messages
@@ -239,7 +349,6 @@ export default function Home() {
       const decoder = new TextDecoder();
 
       let buffer = "";
-      let answer = "";
 
       const processLine = (line: string) => {
         if (!line.startsWith("data:")) return;
@@ -253,22 +362,35 @@ export default function Home() {
           const delta = event.choices?.[0]?.delta?.content;
 
           if (typeof delta === "string" && delta.length > 0) {
+            // A superseded request (stopped, deleted, or replaced by a
+            // newer send in this conversation) must never write into
+            // state again, even if a chunk slips through before the
+            // abort takes effect.
+            if (!isCurrentRequest(conversationId, seq, controller)) return;
+
             answer += delta;
 
-            const updated: Conversation = {
-              ...base,
-              messages: base.messages.map(m =>
-                m.id === assistantMessage.id
-                  ? { ...m, content: answer }
-                  : m
-              ),
-              updatedAt: now()
-            };
-
-            base.messages = updated.messages;
-
+            // Update only this conversation's assistant message, based on
+            // the latest state rather than the snapshot captured when
+            // this request started. If the user has meanwhile switched
+            // conversation, this still lands in its own conversation.
+            const updatedAt = now();
             setConversations(prev =>
-              [updated, ...prev.filter(c => c.id !== updated.id)]
+              prev
+                .map(c =>
+                  c.id === conversationId
+                    ? {
+                        ...c,
+                        messages: c.messages.map(m =>
+                          m.id === assistantMessage.id
+                            ? { ...m, content: answer }
+                            : m
+                        ),
+                        updatedAt
+                      }
+                    : c
+                )
+                .sort((a, b) => b.updatedAt - a.updatedAt)
             );
           }
         } catch {
@@ -298,39 +420,23 @@ export default function Home() {
         processLine(buffer);
       }
 
-      const finished: Conversation = {
-        ...base,
-        messages: base.messages.map(m =>
-          m.id === assistantMessage.id
-            ? {
-                ...m,
-                content: answer || "The model returned an empty response.",
-                status: undefined
-              }
-            : m
-        ),
-        updatedAt: now()
-      };
-
-      await persist(finished);
+      // Persist only if this is still the current request for this
+      // conversation; a stale request finishing late must not overwrite
+      // a newer conversation state or IndexedDB entry.
+      if (isCurrentRequest(conversationId, seq, controller)) {
+        await persist(
+          snapshot(answer || "The model returned an empty response.")
+        );
+      }
 
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") {
-        const stopped: Conversation = {
-          ...base,
-          messages: base.messages.map(m =>
-            m.id === assistantMessage.id
-              ? {
-                  ...m,
-                  content: m.content || "Generation stopped.",
-                  status: undefined
-                }
-              : m
-          ),
-          updatedAt: now()
-        };
-
-        await persist(stopped);
+        // Persist the partial answer unless this request has meanwhile
+        // been superseded (newer send, deletion, import, clear-all), in
+        // which case writing anything would clobber the newer state.
+        if (isCurrentRequest(conversationId, seq, controller)) {
+          await persist(snapshot(answer || "Generation stopped."));
+        }
 
       } else {
         const message =
@@ -338,31 +444,32 @@ export default function Home() {
             ? error.message
             : "Something went wrong.";
 
-        const failed: Conversation = {
-          ...base,
-          messages: base.messages.map(m =>
-            m.id === assistantMessage.id
-              ? {
-                  ...m,
-                  content: message,
-                  status: "error" as const
-                }
-              : m
-          ),
-          updatedAt: now()
-        };
-
-        await persist(failed);
+        if (isCurrentRequest(conversationId, seq, controller)) {
+          await persist(snapshot(message, "error"));
+        }
       }
 
     } finally {
-      abortRef.current = null;
-      setBusy(false);
+      // Only clear the bookkeeping if this request is still the
+      // registered one for its conversation. A stale request finishing
+      // late must not mark a newer request as finished or detach its
+      // controller. Clearing is also scoped to this conversation, so a
+      // background request finishing cannot affect the conversation
+      // currently on screen.
+      if (controllersRef.current.get(conversationId) === controller) {
+        controllersRef.current.delete(conversationId);
+        setStreaming(conversationId, false);
+      }
     }
   };
 
   const remove = async (id: string) => {
     if (!window.confirm("Permanently delete this conversation?")) return;
+
+    // Cancel any in-flight generation for this conversation and
+    // invalidate its callbacks; otherwise the finishing stream would
+    // persist it back to IndexedDB after deletion.
+    invalidateRequest(id);
 
     await deleteConversation(id);
 
@@ -447,6 +554,11 @@ export default function Home() {
       for (const f of data.folders) {
         await saveFolder(f);
       }
+
+      // Imported data replaces local state; in-flight requests belong to
+      // the pre-import state and must not overwrite the imported data
+      // when they eventually finish.
+      invalidateAllRequests();
 
       await refresh();
       setNotice("Import completed.");
@@ -988,6 +1100,8 @@ export default function Home() {
                       "Delete all local conversations and folders? This cannot be undone."
                     )
                   ) {
+                    invalidateAllRequests();
+
                     for (const c of conversations) {
                       await deleteConversation(c.id);
                     }
