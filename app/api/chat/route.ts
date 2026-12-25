@@ -7,25 +7,58 @@ import { chatRequestSchema } from "@/lib/security/validation";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// KOPPUGPT model categories mapped to NVIDIA model IDs.
+// KOPPUGPT model categories mapped to NVIDIA model IDs. The IDs and
+// display names below were verified against NVIDIA's model catalog
+// (build.nvidia.com / docs.api.nvidia.com) on 2026-12-25:
+//   moonshotai/kimi-k3.1-pro              "Kimi K3.1 Pro"
+//   z-ai/glm-5.3-flash                    "GLM-5.3-Flash"
+//   qwen/qwen4-35b-a3b                    "Qwen4-35B-A3B"
+//   nvidia/nemotron-3.5-lightning-30b-a3b "Nemotron 3.5 Lightning 30B A3B"
+// This map is the only source of model IDs: the client sends a category
+// key ("reasoning" | "coding" | "general" | "fast") and the actual ID is
+// resolved here, so a client-supplied model ID is never trusted.
 const AVAILABLE_MODELS = {
   reasoning: {
     name: "Shankar Reasoning",
+    displayName: "Kimi K3.1 Pro",
     id: "moonshotai/kimi-k3.1-pro",
   },
   coding: {
     name: "Shankar Coding",
+    displayName: "GLM-5.3-Flash",
     id: "z-ai/glm-5.3-flash",
   },
   general: {
     name: "Shankar General",
+    displayName: "Qwen4-35B-A3B",
     id: "qwen/qwen4-35b-a3b",
   },
   fast: {
     name: "Shankar Fast",
+    displayName: "Nemotron 3.5 Lightning 30B A3B",
     id: "nvidia/nemotron-3.5-lightning-30b-a3b",
   },
 } as const;
+
+type ResolvedModel = (typeof AVAILABLE_MODELS)[ModelCategory];
+
+// Response headers that tell the client exactly which NVIDIA model this
+// request resolved to (and, for streamed chunks, is serving it). Values
+// come only from the allowlist above - never from the client, the
+// environment, or the API key.
+const MODEL_ID_HEADER = "x-koppugpt-model-id";
+const MODEL_NAME_HEADER = "x-koppugpt-model-name";
+
+function modelHeaders(model: ResolvedModel) {
+  return {
+    [MODEL_ID_HEADER]: model.id,
+    [MODEL_NAME_HEADER]: model.displayName,
+  };
+}
+
+function modelJson(model: ResolvedModel) {
+  return { modelId: model.id, modelName: model.displayName };
+}
 
 type ModelCategory = keyof typeof AVAILABLE_MODELS;
 
@@ -79,12 +112,18 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Shankar General is the default model.
-  const category: ModelCategory = isModelCategory(body.model)
-    ? body.model
-    : "general";
+  // Resolve the requested category to its actual NVIDIA model ID on the
+  // server. An unknown or missing category is rejected outright: never
+  // silently fall back to a different model than the one requested.
+  if (!isModelCategory(body.model)) {
+    return Response.json(
+      { error: "Unknown model. Please choose a model and try again." },
+      { status: 400 }
+    );
+  }
 
-  const selectedModel = AVAILABLE_MODELS[category];
+  const selectedModel = AVAILABLE_MODELS[body.model];
+  const resolvedModelHeaders = modelHeaders(selectedModel);
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 90_000);
@@ -125,7 +164,12 @@ export async function POST(request: NextRequest) {
       } else if (upstream.status === 429) {
         message = "NVIDIA rate limit reached. Wait a moment and try again.";
       } else if (upstream.status === 404) {
-        message = `The ${selectedModel.name} model endpoint is unavailable.`;
+        // Name the exact model that could not be reached so an
+        // unavailable/inaccessible model is never mistaken for success
+        // (or for a fallback model).
+        message =
+          `The ${selectedModel.displayName} model (${selectedModel.id}) ` +
+          `is unavailable or not accessible for this API key.`;
       }
 
       console.error(
@@ -143,15 +187,23 @@ export async function POST(request: NextRequest) {
 
       clearTimeout(timeout);
 
-      return Response.json({ error: message }, { status });
+      // No fallback to another model: report the resolved model's
+      // failure, attributed to that model.
+      return Response.json(
+        { error: message, ...modelJson(selectedModel) },
+        { status, headers: resolvedModelHeaders }
+      );
     }
 
     if (!upstream.body) {
       clearTimeout(timeout);
 
       return Response.json(
-        { error: "NVIDIA returned an empty response stream." },
-        { status: 502 }
+        {
+          error: "NVIDIA returned an empty response stream.",
+          ...modelJson(selectedModel),
+        },
+        { status: 502, headers: resolvedModelHeaders }
       );
     }
 
@@ -188,6 +240,9 @@ export async function POST(request: NextRequest) {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         "X-Accel-Buffering": "no",
+        // Present for the whole stream so the client can attribute this
+        // exact response to the resolved NVIDIA model.
+        ...resolvedModelHeaders,
       },
     });
   } catch (error) {
@@ -195,14 +250,22 @@ export async function POST(request: NextRequest) {
 
     if (error instanceof Error && error.name === "AbortError") {
       return Response.json(
-        { error: "The request timed out. Please try again." },
-        { status: 504 }
+        {
+          error:
+            `The ${selectedModel.displayName} ` +
+            `(${selectedModel.id}) request timed out. Please try again.`,
+          ...modelJson(selectedModel),
+        },
+        { status: 504, headers: resolvedModelHeaders }
       );
     }
 
     return Response.json(
-      { error: "Could not connect to NVIDIA. Please try again." },
-      { status: 502 }
+      {
+        error: "Could not connect to NVIDIA. Please try again.",
+        ...modelJson(selectedModel),
+      },
+      { status: 502, headers: resolvedModelHeaders }
     );
   }
 }

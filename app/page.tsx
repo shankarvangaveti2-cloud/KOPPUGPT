@@ -51,6 +51,8 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  // Message whose full model ID is currently revealed, if any.
+  const [expandedModel, setExpandedModel] = useState<string | null>(null);
   const [folderName, setFolderName] = useState("");
   const [showFolderInput, setShowFolderInput] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
@@ -296,23 +298,78 @@ export default function Home() {
     // the try block so the stopped/error paths below can use it.
     let answer = "";
 
+    // Model attribution for THIS response, filled in from the server's
+    // resolved-model response headers (and the upstream stream's own
+    // reported model, when present) as the request progresses. It is
+    // never derived from the currently selected mode in the UI, so it
+    // stays attached to the correct response even if the user switches
+    // mode or conversation while generating.
+    let responseModelId: string | undefined;
+    let responseModelName: string | undefined;
+    // Set when the upstream reports a different model than the resolved
+    // one: the resolved display name must then stay cleared even if the
+    // final snapshot is built before that clearing has rendered.
+    let responseModelNameCleared = false;
+
+    // Reflect the model attribution collected so far onto this
+    // request's assistant message in state (no-op if superseded).
+    const applyModelInfo = () => {
+      if (!isCurrentRequest(conversationId, seq, controller)) return;
+
+      setConversations(prev =>
+        prev.map(c =>
+          c.id === conversationId
+            ? {
+                ...c,
+                messages: c.messages.map(m =>
+                  m.id === assistantMessage.id
+                    ? {
+                        ...m,
+                        modelId: responseModelId,
+                        modelName: responseModelName
+                      }
+                    : m
+                )
+              }
+            : c
+        )
+      );
+    };
+
     // Snapshot to persist when this request settles. Conversation fields
     // come from the latest rendered state (preserving e.g. a rename made
     // while streaming); the message list is this request's, ending with
-    // its assistant message set to `content`.
+    // its assistant message set to `content` and carrying this
+    // response's model attribution.
     const snapshot = (
       assistantContent: string,
       status?: Message["status"]
-    ): Conversation => ({
-      ...(conversationsRef.current.find(c => c.id === conversationId) ??
-        base),
-      messages: base.messages.map(m =>
-        m.id === assistantMessage.id
-          ? { ...m, content: assistantContent, status }
-          : m
-      ),
-      updatedAt: now()
-    });
+    ): Conversation => {
+      const latest = conversationsRef.current.find(
+        c => c.id === conversationId
+      );
+      const latestAssistant = latest?.messages.find(
+        m => m.id === assistantMessage.id
+      );
+
+      return {
+        ...(latest ?? base),
+        messages: base.messages.map(m =>
+          m.id === assistantMessage.id
+            ? {
+                ...m,
+                content: assistantContent,
+                status,
+                modelId: responseModelId ?? latestAssistant?.modelId,
+                modelName: responseModelNameCleared
+                  ? undefined
+                  : responseModelName ?? latestAssistant?.modelName
+              }
+            : m
+        ),
+        updatedAt: now()
+      };
+    };
 
     try {
       const history = base.messages
@@ -334,8 +391,29 @@ export default function Home() {
         signal: controller.signal
       });
 
+      // The server resolves the selected category to an actual NVIDIA
+      // model ID from its own allowlist and reports it here; the client
+      // never supplies a model ID. Read this before the ok check so
+      // failed responses are attributed to the attempted model as well.
+      const headerModelId =
+        response.headers.get("x-koppugpt-model-id")?.trim() || undefined;
+      const headerModelName =
+        response.headers.get("x-koppugpt-model-name")?.trim() || undefined;
+
+      if (headerModelId || headerModelName) {
+        responseModelId = headerModelId ?? responseModelId;
+        responseModelName = headerModelName ?? responseModelName;
+        applyModelInfo();
+      }
+
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
+        if (typeof data.modelId === "string" && data.modelId.trim()) {
+          responseModelId = data.modelId.trim();
+          if (typeof data.modelName === "string" && data.modelName.trim()) {
+            responseModelName = data.modelName.trim();
+          }
+        }
         throw new Error(
           data.error || `Request failed (${response.status})`
         );
@@ -359,6 +437,20 @@ export default function Home() {
 
         try {
           const event = JSON.parse(payload);
+
+          // Upstream chunks also report the model that actually served
+          // them. If it differs from the server-resolved model above,
+          // trust the reported ID and drop the resolved display name so
+          // a name can never be paired with the wrong model ID.
+          const reportedModel =
+            typeof event.model === "string" ? event.model.trim() : "";
+          if (reportedModel && reportedModel !== responseModelId) {
+            responseModelId = reportedModel;
+            responseModelName = undefined;
+            responseModelNameCleared = true;
+            applyModelInfo();
+          }
+
           const delta = event.choices?.[0]?.delta?.content;
 
           if (typeof delta === "string" && delta.length > 0) {
@@ -885,14 +977,43 @@ export default function Home() {
                       )}
                     </div>
 
-                    {m.role === "assistant" && m.content && (
+                    {m.role === "assistant" && (m.content || m.modelId) && (
                       <div className="message-actions">
-                        <button onClick={() => copy(m.id, m.content)}>
-                          {copied === m.id
-                            ? <Check size={13} />
-                            : <Copy size={13} />}
-                          {copied === m.id ? "Copied" : "Copy"}
-                        </button>
+                        {m.content && (
+                          <button onClick={() => copy(m.id, m.content)}>
+                            {copied === m.id
+                              ? <Check size={13} />
+                              : <Copy size={13} />}
+                            {copied === m.id ? "Copied" : "Copy"}
+                          </button>
+                        )}
+
+                        {m.modelId && (
+                          <span className="model-info">
+                            <button
+                              type="button"
+                              className="model-info-toggle"
+                              aria-expanded={expandedModel === m.id}
+                              aria-label={
+                                expandedModel === m.id
+                                  ? "Hide full model ID"
+                                  : "Reveal full model ID"
+                              }
+                              title={m.modelId}
+                              onClick={() =>
+                                setExpandedModel(prev =>
+                                  prev === m.id ? null : m.id
+                                )
+                              }
+                            >
+                              {m.modelName ?? m.modelId}
+                            </button>
+
+                            {expandedModel === m.id && (
+                              <code className="model-id">{m.modelId}</code>
+                            )}
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
