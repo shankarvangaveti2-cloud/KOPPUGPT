@@ -20,6 +20,16 @@ export type Message = {
   modelId?: string;
   modelName?: string;
   reportedModelId?: string;
+  // Routing attribution (Auto mode era): what the user requested, the
+  // category the backend actually used, whether Auto routing chose it,
+  // and whether the single controlled Auto fallback fired (with the
+  // model that failed first). All optional for backward compatibility
+  // with messages stored before these existed.
+  requestedMode?: "auto" | "reasoning" | "coding" | "general" | "fast";
+  category?: "reasoning" | "coding" | "general" | "fast";
+  autoRouted?: boolean;
+  fallbackUsed?: boolean;
+  fallbackFromModelId?: string;
 };
 export type Conversation = {
   id: string;

@@ -211,7 +211,44 @@ function sanitizeMessage(value: unknown): Message {
     modelId: optionalCleanString(value.modelId, 200),
     modelName: optionalCleanString(value.modelName, 200),
     reportedModelId: optionalCleanString(value.reportedModelId, 200),
+    requestedMode: optionalModeString(value.requestedMode),
+    category: optionalCategoryString(value.category),
+    autoRouted: optionalBoolean(value.autoRouted),
+    fallbackUsed: optionalBoolean(value.fallbackUsed),
+    fallbackFromModelId: optionalCleanString(
+      value.fallbackFromModelId,
+      200
+    ),
   };
+}
+
+const MESSAGE_CATEGORIES = new Set([
+  "reasoning",
+  "coding",
+  "general",
+  "fast",
+]);
+
+function optionalModeString(value: unknown) {
+  if (value === undefined) return undefined;
+  if (value === "auto" || MESSAGE_CATEGORIES.has(value as string)) {
+    return value as Message["requestedMode"];
+  }
+  invalidImport();
+}
+
+function optionalCategoryString(value: unknown) {
+  if (value === undefined) return undefined;
+  if (MESSAGE_CATEGORIES.has(value as string)) {
+    return value as Message["category"];
+  }
+  invalidImport();
+}
+
+function optionalBoolean(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") invalidImport();
+  return value;
 }
 
 function sanitizeConversation(value: unknown): Conversation {
