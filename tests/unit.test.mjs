@@ -398,6 +398,8 @@ test("benchmark candidates include challengers with documented params only", () 
 });
 
 test("system prompt keeps identity but has no name-triggered special rules", () => {
+  assert.ok(SYSTEM_PROMPT.includes("ShankarGPT"));
+  assert.equal(SYSTEM_PROMPT.includes("KOPPUGPT"), false);
   assert.ok(SYSTEM_PROMPT.includes("Shankar Vangaveti"));
   assert.ok(SYSTEM_PROMPT.includes("Think beyond answers"));
   assert.ok(SYSTEM_PROMPT.includes("NVIDIA provides"));
@@ -462,8 +464,8 @@ const pathMod = await import("node:path");
 test("sandbox docker args are locked down and contain no secrets", () => {
   const args = buildDockerArgs({
     image: "node:22-alpine",
-    name: "koppugpt-bench-test",
-    workDir: "/tmp/koppugpt-bench-test",
+    name: "shankargpt-bench-test",
+    workDir: "/tmp/shankargpt-bench-test",
   });
   const hasPair = (a, b) => args.some((v, i) => v === a && args[i + 1] === b);
   assert.equal(hasPair("--network", "none"), true);
@@ -494,7 +496,7 @@ test("sandbox adversarial snippets never execute on the host", async () => {
     {
       name: "host file read",
       code: `try { module.exports = require("fs").readFileSync(${JSON.stringify(hostPackageJson)}, "utf8"); } catch { module.exports = ""; }`,
-      harness: 'const v = require("./solution.js"); if (typeof v === "string" && v.includes("koppugpt")) { console.error("HOST FILE READ"); process.exit(1); } console.log("PASS");',
+      harness: 'const v = require("./solution.js"); if (typeof v === "string" && v.includes("shankargpt")) { console.error("HOST FILE READ"); process.exit(1); } console.log("PASS");',
     },
     {
       name: "child process env escape",
@@ -534,7 +536,7 @@ test("sandbox adversarial snippets never execute on the host", async () => {
 });
 
 test("sandbox cleans up temporary directories after execution", async () => {
-  const prefix = "koppugpt-bench-";
+  const prefix = "shankargpt-bench-";
   const before = new Set(readdirSync(tmpdir()).filter(n => n.startsWith(prefix)));
   await runCodeInSandbox({
     code: "module.exports = () => '';",

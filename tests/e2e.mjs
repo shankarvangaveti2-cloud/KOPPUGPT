@@ -265,9 +265,9 @@ try {
     check(`${mode}: status 200`, res.status === 200, `got ${res.status}`);
     check(
       `${mode}: resolved-model headers`,
-      res.headers.get("x-koppugpt-model-id") === modelId &&
-        res.headers.get("x-koppugpt-model-name") === modelName,
-      `id=${res.headers.get("x-koppugpt-model-id")}`
+      res.headers.get("x-shankargpt-model-id") === modelId &&
+        res.headers.get("x-shankargpt-model-name") === modelName,
+      `id=${res.headers.get("x-shankargpt-model-id")}`
     );
     check(
       `${mode}: streamed content intact`,
@@ -330,26 +330,26 @@ try {
     check(
       "auto: coding request routed to Coding/GLM",
       r.res.status === 200 &&
-        r.res.headers.get("x-koppugpt-category") === "coding" &&
-        r.res.headers.get("x-koppugpt-requested-mode") === "auto" &&
-        r.res.headers.get("x-koppugpt-auto-routed") === "true" &&
-        r.res.headers.get("x-koppugpt-model-id") === "z-ai/glm-5.3-flash"
+        r.res.headers.get("x-shankargpt-category") === "coding" &&
+        r.res.headers.get("x-shankargpt-requested-mode") === "auto" &&
+        r.res.headers.get("x-shankargpt-auto-routed") === "true" &&
+        r.res.headers.get("x-shankargpt-model-id") === "z-ai/glm-5.3-flash"
     );
 
     r = await autoReq("Prove the theorem about the integral of x^2");
     check(
       "auto: math request routed to Reasoning/Kimi",
       r.res.status === 200 &&
-        r.res.headers.get("x-koppugpt-category") === "reasoning" &&
-        r.res.headers.get("x-koppugpt-model-id") === "moonshotai/kimi-k3.1-pro"
+        r.res.headers.get("x-shankargpt-category") === "reasoning" &&
+        r.res.headers.get("x-shankargpt-model-id") === "moonshotai/kimi-k3.1-pro"
     );
 
     r = await autoReq("What is the capital of France?");
     check(
       "auto: simple question routed to Fast/Nemotron",
       r.res.status === 200 &&
-        r.res.headers.get("x-koppugpt-category") === "fast" &&
-        r.res.headers.get("x-koppugpt-model-id") ===
+        r.res.headers.get("x-shankargpt-category") === "fast" &&
+        r.res.headers.get("x-shankargpt-model-id") ===
           "nvidia/nemotron-3.5-lightning-30b-a3b"
     );
 
@@ -357,17 +357,17 @@ try {
     check(
       "auto: uncertain request defaults to General/Qwen",
       r.res.status === 200 &&
-        r.res.headers.get("x-koppugpt-category") === "general" &&
-        r.res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b"
+        r.res.headers.get("x-shankargpt-category") === "general" &&
+        r.res.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b"
     );
 
     r = await autoReq("What is the capital of France?", "coding");
     check(
       "manual mode overrides auto routing",
       r.res.status === 200 &&
-        r.res.headers.get("x-koppugpt-requested-mode") === "coding" &&
-        r.res.headers.get("x-koppugpt-auto-routed") === "false" &&
-        r.res.headers.get("x-koppugpt-category") === "coding"
+        r.res.headers.get("x-shankargpt-requested-mode") === "coding" &&
+        r.res.headers.get("x-shankargpt-auto-routed") === "false" &&
+        r.res.headers.get("x-shankargpt-category") === "coding"
     );
 
     // 1d) Controlled Auto fallback: primary 500 before content -> one
@@ -380,13 +380,13 @@ try {
       check(
         "auto fallback: GLM 500 -> General succeeds, disclosed",
         res.status === 200 &&
-          res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
-          res.headers.get("x-koppugpt-category") === "general" &&
-          res.headers.get("x-koppugpt-fallback-used") === "true" &&
-          res.headers.get("x-koppugpt-fallback-from-model-id") ===
+          res.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
+          res.headers.get("x-shankargpt-category") === "general" &&
+          res.headers.get("x-shankargpt-fallback-used") === "true" &&
+          res.headers.get("x-shankargpt-fallback-from-model-id") ===
             "z-ai/glm-5.3-flash" &&
           body.includes("from qwen/qwen4-35b-a3b"),
-        `status=${res.status} model=${res.headers.get("x-koppugpt-model-id")}`
+        `status=${res.status} model=${res.headers.get("x-shankargpt-model-id")}`
       );
       check(
         "auto fallback: exactly two upstream calls (GLM then Qwen)",
@@ -413,7 +413,7 @@ try {
         "auto: upstream 401 -> no fallback attempt",
         res.status === 401 &&
           receivedModels.length === callsBefore + 1 &&
-          res.headers.get("x-koppugpt-fallback-used") === null
+          res.headers.get("x-shankargpt-fallback-used") === null
       );
     }
 
@@ -463,7 +463,7 @@ try {
       "auto: upstream 429 -> no fallback attempt",
       res429.status === 429 &&
         receivedModels.length === callsBefore429 + 1 &&
-        res429.headers.get("x-koppugpt-fallback-used") === null
+        res429.headers.get("x-shankargpt-fallback-used") === null
     );
 
     const callsBeforeEmpty = receivedModels.length;
@@ -477,8 +477,8 @@ try {
     check(
       "auto: empty stream before content -> fallback succeeds",
       resEmpty.status === 200 &&
-        resEmpty.headers.get("x-koppugpt-fallback-used") === "true" &&
-        resEmpty.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        resEmpty.headers.get("x-shankargpt-fallback-used") === "true" &&
+        resEmpty.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
         emptyBody.includes("from qwen/qwen4-35b-a3b") &&
         JSON.stringify(receivedModels.slice(callsBeforeEmpty)) ===
           JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"])
@@ -560,7 +560,7 @@ try {
   );
   check(
     "404 attribution via header + body",
-    res404.headers.get("x-koppugpt-model-id") === "z-ai/glm-5.3-flash" &&
+    res404.headers.get("x-shankargpt-model-id") === "z-ai/glm-5.3-flash" &&
       body404.modelId === "z-ai/glm-5.3-flash"
   );
   check(
@@ -585,7 +585,7 @@ try {
     check(
       `upstream ${marker} -> ${expected}`,
       res.status === expected &&
-        res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        res.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
         body.modelId === "qwen/qwen4-35b-a3b",
       `status=${res.status}`
     );
@@ -607,7 +607,7 @@ try {
       "empty upstream stream passes through as empty 200",
       res.status === 200 &&
         body === "" &&
-        res.headers.get("x-koppugpt-model-id") ===
+        res.headers.get("x-shankargpt-model-id") ===
           "nvidia/nemotron-3.5-lightning-30b-a3b"
     );
   }
@@ -640,7 +640,7 @@ try {
         const body = await res.text();
         return (
           res.status === 200 &&
-          res.headers.get("x-koppugpt-model-id") === modelId &&
+          res.headers.get("x-shankargpt-model-id") === modelId &&
           body.includes(`from ${modelId}`)
         );
       })
@@ -821,7 +821,7 @@ try {
     );
     check(
       "504 attributes the attempted resolved model",
-      res.headers.get("x-koppugpt-model-id") === "z-ai/glm-5.3-flash" &&
+      res.headers.get("x-shankargpt-model-id") === "z-ai/glm-5.3-flash" &&
         body.modelId === "z-ai/glm-5.3-flash"
     );
     await new Promise(r => setTimeout(r, 300));
@@ -855,8 +855,8 @@ try {
       "auto: headers timeout -> fallback succeeds promptly",
       res.status === 200 &&
         elapsed < 4_000 &&
-        res.headers.get("x-koppugpt-fallback-used") === "true" &&
-        res.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        res.headers.get("x-shankargpt-fallback-used") === "true" &&
+        res.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
         body.includes("Mock reply"),
       `status=${res.status} elapsed=${elapsed}ms`
     );
@@ -886,10 +886,10 @@ try {
       "auto: reasoning-only stream + first-content budget -> fallback",
       resF.status === 200 &&
         elapsedF < 2_500 &&
-        resF.headers.get("x-koppugpt-fallback-used") === "true" &&
-        resF.headers.get("x-koppugpt-fallback-from-model-id") ===
+        resF.headers.get("x-shankargpt-fallback-used") === "true" &&
+        resF.headers.get("x-shankargpt-fallback-from-model-id") ===
           "z-ai/glm-5.3-flash" &&
-        resF.headers.get("x-koppugpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        resF.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
         bodyF.includes("Mock reply") &&
         JSON.stringify(receivedModels.slice(callsF)) ===
           JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]),
@@ -914,7 +914,7 @@ try {
     check(
       "manual: reasoning-only stream passes through, no fallback/budget",
       resM.status === 200 &&
-        resM.headers.get("x-koppugpt-fallback-used") === null &&
+        resM.headers.get("x-shankargpt-fallback-used") === null &&
         receivedModels.length === callsM + 1 &&
         bodyM.includes("reasoning_content"),
       `status=${resM.status} calls=${receivedModels.length - callsM}`

@@ -20,7 +20,7 @@ import {
 // to a category deterministically (lib/ai/models.ts (Auto routing section)). A saved manual
 // preference always wins over this default.
 const MODEL_OPTIONS = [
-  { value: "auto", label: "Shankar Auto", description: "KOPPUGPT picks the best mode for each request" },
+  { value: "auto", label: "Shankar Auto", description: "ShankarGPT picks the best mode for each request" },
   { value: "reasoning", label: "Shankar Reasoning", description: "Deep thinking and complex problem-solving" },
   { value: "coding", label: "Shankar Coding", description: "Programming, debugging and algorithms" },
   { value: "general", label: "Shankar General", description: "Everyday conversations, learning and writing" },
@@ -184,12 +184,12 @@ const MessageArticle = memo(function MessageArticle({
           key={m.id}
         >
           <div className="message-avatar">
-            {m.role === "user" ? "Y" : "K"}
+            {m.role === "user" ? "Y" : "S"}
           </div>
 
           <div className="message-body">
             <div className="message-meta">
-              {m.role === "user" ? "YOU" : "KOPPUGPT"}
+              {m.role === "user" ? "YOU" : "ShankarGPT"}
 
               {m.status === "streaming" && (
                 <span className="streaming-label">
@@ -291,7 +291,7 @@ const MessageArticle = memo(function MessageArticle({
                             {m.reportedModelId}
                           </code>
                           <span className="model-info-kind">
-                            Resolved by KOPPUGPT
+                            Resolved by ShankarGPT
                           </span>
                           <code className="model-id">{m.modelId}</code>
                         </>
@@ -299,8 +299,8 @@ const MessageArticle = memo(function MessageArticle({
                         <>
                           <span className="model-info-kind">
                             {m.reportedModelId
-                              ? "Reported by NVIDIA · Resolved by KOPPUGPT"
-                              : "Resolved by KOPPUGPT"}
+                              ? "Reported by NVIDIA · Resolved by ShankarGPT"
+                              : "Resolved by ShankarGPT"}
                           </span>
                           <code className="model-id">
                             {m.reportedModelId ?? m.modelId}
@@ -440,6 +440,8 @@ export default function Home() {
       .then(d => setApiConfigured(d.configured))
       .catch(() => setApiConfigured(false));
 
+    // Storage keys intentionally keep their pre-rebrand names
+    // ("koppugpt-*") so existing users keep settings/conversations.
     const savedTheme = localStorage.getItem("koppugpt-theme");
     if (savedTheme === "light") setTheme("light");
 
@@ -678,7 +680,7 @@ export default function Home() {
     let firstVisibleMs: number | undefined;
 
     // Model attribution for THIS response. Two facts are kept apart:
-    // - responseModelId/Name: model RESOLVED BY THE KOPPUGPT BACKEND
+    // - responseModelId/Name: model RESOLVED BY THE SHANKARGPT BACKEND
     //   for the requested category (response headers). Alone, this does
     //   NOT prove NVIDIA served that model.
     // - responseReportedModelId: model ACTUALLY REPORTED BY NVIDIA in
@@ -816,19 +818,19 @@ export default function Home() {
       // never supplies a model ID. Read this before the ok check so
       // failed responses are attributed to the attempted model as well.
       const headerModelId =
-        response.headers.get("x-koppugpt-model-id")?.trim() || undefined;
+        response.headers.get("x-shankargpt-model-id")?.trim() || undefined;
       const headerModelName =
-        response.headers.get("x-koppugpt-model-name")?.trim() || undefined;
+        response.headers.get("x-shankargpt-model-name")?.trim() || undefined;
       const headerRequestedMode =
-        response.headers.get("x-koppugpt-requested-mode")?.trim() || undefined;
+        response.headers.get("x-shankargpt-requested-mode")?.trim() || undefined;
       const headerCategory =
-        response.headers.get("x-koppugpt-category")?.trim() || undefined;
+        response.headers.get("x-shankargpt-category")?.trim() || undefined;
       const headerAutoRouted =
-        response.headers.get("x-koppugpt-auto-routed")?.trim();
+        response.headers.get("x-shankargpt-auto-routed")?.trim();
       const headerFallbackUsed =
-        response.headers.get("x-koppugpt-fallback-used")?.trim();
+        response.headers.get("x-shankargpt-fallback-used")?.trim();
       const headerFallbackFrom =
-        response.headers.get("x-koppugpt-fallback-from-model-id")?.trim() ||
+        response.headers.get("x-shankargpt-fallback-from-model-id")?.trim() ||
         undefined;
       if (
         headerRequestedMode === "auto" ||
@@ -1052,7 +1054,7 @@ export default function Home() {
         // Client-side timing summary (durations/counts only, never
         // message content). Authoritative timing is logged server-side.
         console.debug(
-          "[koppugpt timing]",
+          "[shankargpt timing]",
           JSON.stringify({
             selectedMode: modelRef.current,
             resolvedModelId: responseModelId,
@@ -1289,7 +1291,7 @@ export default function Home() {
     const a = document.createElement("a");
 
     a.href = url;
-    a.download = "koppugpt-export.json";
+    a.download = "shankargpt-export.json";
     a.click();
 
     URL.revokeObjectURL(url);
@@ -1317,7 +1319,7 @@ export default function Home() {
       setNotice("Import completed. Previous local data was replaced.");
 
     } catch {
-      setNotice("That file is not a valid KOPPUGPT version 1 export. Nothing was imported.");
+      setNotice("That file is not a valid ShankarGPT version 1 export. Nothing was imported.");
     }
   };
 
@@ -1331,12 +1333,12 @@ export default function Home() {
       >
         <div className="brand-row">
           <div className="brand-mark">
-            <span>K</span>
+            <span>S</span>
           </div>
 
           {sidebarOpen && (
             <div className="brand-copy">
-              <strong>KOPPU<span>GPT</span></strong>
+              <strong>Shankar<span>GPT</span></strong>
               <small>THINK BEYOND ANSWERS</small>
             </div>
           )}
@@ -1527,7 +1529,7 @@ export default function Home() {
                   modelRef.current = nextModel;
                   localStorage.setItem("koppugpt-model", nextModel);
                 }}
-                aria-label="Choose KOPPUGPT model"
+                aria-label="Choose ShankarGPT model"
               >
                 {MODEL_OPTIONS.map(option => (
                   <option key={option.value} value={option.value}>
@@ -1574,7 +1576,7 @@ export default function Home() {
               </div>
 
               <div className="welcome-symbol">
-                <div className="symbol-core">K</div>
+                <div className="symbol-core">S</div>
                 <span className="orbit orbit-one" />
                 <span className="orbit orbit-two" />
               </div>
@@ -1669,7 +1671,7 @@ export default function Home() {
                   send();
                 }
               }}
-              placeholder="Ask KOPPUGPT anything…"
+              placeholder="Ask ShankarGPT anything…"
               rows={1}
             />
 
@@ -1707,7 +1709,7 @@ export default function Home() {
           </div>
 
           <p className="disclaimer">
-            KOPPUGPT can make mistakes. Verify important information.
+            ShankarGPT can make mistakes. Verify important information.
           </p>
         </div>
       </section>
@@ -1813,7 +1815,7 @@ export default function Home() {
               <div className="setting-row">
                 <div>
                   <strong>Import conversations</strong>
-                  <small>Restore a KOPPUGPT JSON backup.</small>
+                  <small>Restore a ShankarGPT JSON backup.</small>
                 </div>
 
                 <label className="setting-action file-label">
@@ -1862,7 +1864,7 @@ export default function Home() {
             </div>
 
             <div className="settings-footer">
-              KOPPUGPT · Version 1.0.0 · Think beyond answers.
+              ShankarGPT · Version 1.0.0 · Think beyond answers.
             </div>
           </section>
         </div>

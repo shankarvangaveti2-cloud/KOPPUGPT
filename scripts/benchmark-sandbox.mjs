@@ -150,8 +150,8 @@ export async function runCodeInSandbox({
     return { status: SANDBOX_UNAVAILABLE, detail: preflight.detail };
   }
 
-  const dir = mkdtempSync(path.join(tmpdir(), "koppugpt-bench-"));
-  const name = `koppugpt-bench-${randomBytes(6).toString("hex")}`;
+  const dir = mkdtempSync(path.join(tmpdir(), "shankargpt-bench-"));
+  const name = `shankargpt-bench-${randomBytes(6).toString("hex")}`;
   try {
     writeFileSync(path.join(dir, "solution.js"), code);
     writeFileSync(path.join(dir, "main.cjs"), harness);
