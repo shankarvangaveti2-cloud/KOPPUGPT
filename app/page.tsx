@@ -988,23 +988,39 @@ export default function Home() {
         }
 
         const updatedAt = now();
-        setConversations(prev =>
-          prev
-            .map(c =>
-              c.id === conversationId
-                ? {
-                    ...c,
-                    messages: c.messages.map(m =>
-                      m.id === assistantMessage.id
-                        ? { ...m, content: answer }
-                        : m
-                    ),
-                    updatedAt
-                  }
-                : c
-            )
-            .sort(compareConversations)
-        );
+        setConversations(prev => {
+          const index = prev.findIndex(c => c.id === conversationId);
+          if (index === -1) return prev;
+
+          const updated = {
+            ...prev[index],
+            messages: prev[index].messages.map(m =>
+              m.id === assistantMessage.id
+                ? { ...m, content: answer }
+                : m
+            ),
+            updatedAt
+          };
+
+          // Re-insert at the position the shared ordering rule dictates
+          // (pinned first, then newest) without re-sorting the whole list
+          // on every streamed flush. Ordering is identical to the previous
+          // .sort(compareConversations), but historical rows keep their
+          // object identity and only the streaming row re-renders.
+          const rest = prev.filter((_, i) => i !== index);
+          let insertAt = rest.length;
+          for (let i = 0; i < rest.length; i++) {
+            if (compareConversations(updated, rest[i]) < 0) {
+              insertAt = i;
+              break;
+            }
+          }
+          return [
+            ...rest.slice(0, insertAt),
+            updated,
+            ...rest.slice(insertAt)
+          ];
+        });
       };
 
       const processLine = (line: string) => {

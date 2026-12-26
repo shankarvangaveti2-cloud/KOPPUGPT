@@ -12,6 +12,8 @@
 // errors, so chat stays available (and still bounded per instance)
 // during a Redis outage instead of failing open completely.
 
+import { createHash } from "node:crypto";
+
 export interface RateLimitResult {
   success: boolean;
   limit: number;
@@ -162,7 +164,8 @@ export async function checkRateLimit(
 ): Promise<RateLimitResult> {
   // Hash the client IP before using it as a limiter key: rate limiting
   // needs stable buckets, not raw IP addresses stored in Redis/memory.
-  const { createHash } = await import("node:crypto");
+  // createHash is imported once at module scope (not dynamically per
+  // request) so the hot path pays no dynamic-import overhead.
   const hashedKey = createHash("sha256").update(key).digest("hex");
 
   const limiter = await loadUpstashLimiter();

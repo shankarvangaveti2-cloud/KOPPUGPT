@@ -163,6 +163,57 @@ export function isModelCategory(
   );
 }
 
+// --- Optional per-category tuning overrides (A/B testing / rollback) ---
+// The allowlist above is the source of truth for model IDs and for the
+// production-default generation parameters. These env overrides let an
+// operator A/B a reasoning setting or output ceiling and roll it back
+// WITHOUT a code change or redeploy of the application logic. Only
+// documented, supported parameter names are accepted; anything invalid
+// is ignored and the allowlist value is used. Unset = exactly the
+// allowlist configuration (the defaults are never changed here).
+//   KOPPUGPT_<CATEGORY>_REASONING_EFFORT   low | high | max
+//   KOPPUGPT_<CATEGORY>_REASONING_BUDGET   positive integer
+//   KOPPUGPT_<CATEGORY>_MAX_TOKENS         positive integer
+// Example: KOPPUGPT_CODING_REASONING_EFFORT=low npm run benchmark -- --models coding
+const REASONING_EFFORT_VALUES = new Set(["low", "high", "max"]);
+
+function applyEnvOverrides(
+  category: ModelCategory,
+  model: ModelConfig
+): ModelConfig {
+  const prefix = `KOPPUGPT_${category.toUpperCase()}_`;
+  let next: ModelConfig | null = null;
+  const withOverride = (patch: Partial<ModelConfig>) => {
+    next = { ...(next ?? model), ...patch };
+  };
+
+  const effort = process.env[`${prefix}REASONING_EFFORT`];
+  if (typeof effort === "string" && effort.trim()) {
+    const value = effort.trim().toLowerCase();
+    if (REASONING_EFFORT_VALUES.has(value)) {
+      withOverride({ reasoningEffort: value as ModelConfig["reasoningEffort"] });
+    }
+  }
+
+  const budget = process.env[`${prefix}REASONING_BUDGET`];
+  if (typeof budget === "string" && budget.trim()) {
+    const value = Number(budget);
+    if (Number.isFinite(value) && value > 0) {
+      withOverride({ reasoningBudget: Math.floor(value) });
+    }
+  }
+
+  const maxTokens = process.env[`${prefix}MAX_TOKENS`];
+  if (typeof maxTokens === "string" && maxTokens.trim()) {
+    const value = Number(maxTokens);
+    if (Number.isFinite(value) && value > 0) {
+      withOverride({ maxTokens: Math.floor(value) });
+    }
+  }
+
+  return next ?? model;
+}
+
 /**
  * Resolve a client-supplied category to its actual NVIDIA model.
  * Returns null for anything that is not exactly one of the allowlisted
@@ -171,7 +222,7 @@ export function isModelCategory(
  */
 export function resolveModel(category: unknown): ResolvedModel | null {
   if (!isModelCategory(category)) return null;
-  return AVAILABLE_MODELS[category];
+  return applyEnvOverrides(category, AVAILABLE_MODELS[category]);
 }
 
 // Response headers reporting the model resolved by the ShankarGPT backend
@@ -402,7 +453,9 @@ export interface RouteDecision {
 //   1. strong structural coding evidence (fences, stack traces,
 //      compiler errors, file references, code-shaped lines)
 //   2. coding intent (fix/debug/implement/... a code object)
-//   3. strong reasoning evidence (prove, derivative, integral, ...)
+//   3. strong reasoning evidence (prove, derivative, integral, ...),
+//      difficult-analysis phrasing (trade-offs, root cause, ...), or a
+//      math/statistics topic combined with an explicit problem cue
 //   4. fast: single-step arithmetic / very simple questions
 //   5. weaker reasoning evidence (multi-op arithmetic, calculations)
 //   6. General (default, low confidence)
@@ -418,11 +471,29 @@ const CODING_INTENT =
   /\b(fix|debug|implement|refactor|build|create|write|generate|optimize|port|convert)\b[^.]{0,50}\b(code|function|class|script|program|bug|component|endpoint|query|regex|algorithm|app|website|service|module|method|handler)\b/i;
 const CODING_INTENT_BARE = /\b(debug|refactor)\b/i;
 
+// Inherently problem-shaped: these are reasoning requests even as bare
+// phrases ("Prove the theorem", "Find the derivative").
 const STRONG_REASONING_SIGNALS = [
-  /\b(prove|theorem|lemma|corollary|integral|integrate|derivative|differentiate|differential equation|probability|statistics|combinatorics|syllogism|logic puzzle|paradox|derive|solve for)\b/i,
+  /\b(prove|theorem|lemma|corollary|integral|integrate|derivative|differentiate|differential equation|combinatorics|syllogism|logic puzzle|paradox|derive|solve for)\b/i,
   /\b(step[- ]by[- ]step|work through|reason through|multi[- ]step)\b/i,
   /\b(if .{0,40}then.{0,40}therefore)\b/i,
 ];
+
+// Topical math/statistics words are only reasoning when the turn is
+// actually asking for a solution or derivation. "What is probability?"
+// is a definition (General), not a reasoning problem - this stops a
+// single technical word from triggering the Reasoning category.
+const MATH_TOPIC_RE =
+  /\b(probability|statistics|algebra|geometry|calculus|trigonometry|linear algebra|number theory|set theory|graph theory|topology|permutations?|combinations?|logarithm|polynomial|matrix|matrices|vector|vectors|equation)\b/i;
+const PROBLEM_CUE_RE =
+  /\b(solve|prove|calculate|compute|find|derive|evaluate|determine|simplify|factor|expand|how many|how much|what is the value|show that|verify|which of the following|choose the correct)\b/i;
+
+// Difficult-analysis phrasing: comparing alternatives, trade-offs,
+// system design, root-cause analysis. Kept separate from the topical
+// math check so ordinary explanations ("Explain photosynthesis simply")
+// stay General.
+const ANALYSIS_SIGNALS =
+  /\b(analy[sz](?:e|is)|compare and contrast|trade[- ]?offs?|pros and cons|design a (system|solution|architecture|plan)|software architecture|system architecture|root cause|evaluate (?:the )?(?:options|alternatives|approaches))\b/i;
 
 const REASONING_ARITHMETIC_SIGNALS = [
   /\d+\s*[+\-*/^=x\u00d7\u00f7]\s*\d+/,
@@ -501,12 +572,16 @@ export function classifyAutoRequest(
     };
   }
 
-  if (countMatches(STRONG_REASONING_SIGNALS, text) >= 1) {
-    return {
-      category: "reasoning",
-      reason: `math-logic-signal${suffix}`,
-      confidence: "high",
-    };
+  const strongReasoning = countMatches(STRONG_REASONING_SIGNALS, text) >= 1;
+  const analysisRequest = ANALYSIS_SIGNALS.test(text);
+  const mathProblem = MATH_TOPIC_RE.test(text) && PROBLEM_CUE_RE.test(text);
+  if (strongReasoning || analysisRequest || mathProblem) {
+    const reason = strongReasoning
+      ? `math-logic-signal${suffix}`
+      : analysisRequest
+        ? `analysis-signal${suffix}`
+        : `math-problem${suffix}`;
+    return { category: "reasoning", reason, confidence: "high" };
   }
 
   // Fast is judged on the latest turn alone (never inherited context):
@@ -558,7 +633,7 @@ export function resolveRequestedMode(
     return {
       requestedMode: requested,
       category: requested,
-      model: AVAILABLE_MODELS[requested],
+      model: resolveModel(requested)!,
       autoRouted: false,
     };
   }
@@ -567,7 +642,7 @@ export function resolveRequestedMode(
   return {
     requestedMode: "auto",
     category: decision.category,
-    model: AVAILABLE_MODELS[decision.category],
+    model: resolveModel(decision.category)!,
     autoRouted: true,
     routeReason: decision.reason,
   };

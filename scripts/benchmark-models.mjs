@@ -18,6 +18,8 @@
 //   NVIDIA_API_KEY=... npm run benchmark                        # all candidates, 1 rep (exploratory!)
 //   NVIDIA_API_KEY=... npm run benchmark -- --reps 5 --models production
 //   NVIDIA_API_KEY=... npm run benchmark -- --glm-effort low   # GLM reasoning A/B
+//   NVIDIA_API_KEY=... npm run benchmark -- --kimi-effort both # Kimi low vs high
+//   NVIDIA_API_KEY=... npm run benchmark -- --nemotron-budget 256  # Fast budget A/B
 //
 // The key is read from the environment only, sent only as the
 // Authorization header to the chat endpoint, never passed to the
@@ -254,6 +256,11 @@ function parseArgs(argv) {
     timeoutMs: 120_000,
     output: "benchmark-results.json",
     glmEffort: "both",
+    // "production" = use each candidate's allowlisted params unchanged.
+    // "low" | "high" | "both" expands Kimi into reasoning_effort variants.
+    kimiEffort: "production",
+    // 0 = production reasoning_budget; a positive value A/Bs Nemotron.
+    nemotronBudget: 0,
     executeCode: true,
     dryRun: false,
   };
@@ -268,6 +275,9 @@ function parseArgs(argv) {
     else if (a === "--timeout-ms") args.timeoutMs = Math.max(1000, parseInt(next(), 10) || 120_000);
     else if (a === "--output") args.output = next();
     else if (a === "--glm-effort") args.glmEffort = next();
+    else if (a === "--kimi-effort") args.kimiEffort = next();
+    else if (a === "--nemotron-budget")
+      args.nemotronBudget = Math.max(0, parseInt(next(), 10) || 0);
     else if (a === "--no-execute-code") args.executeCode = false;
     else if (a === "--help" || a === "-h") args.help = true;
     else throw new Error(`Unknown argument: ${a}`);
@@ -275,7 +285,7 @@ function parseArgs(argv) {
   return args;
 }
 
-function selectCandidates(spec, glmEffort) {
+function selectCandidates(spec, glmEffort, kimiEffort, nemotronBudget) {
   let pool;
   if (spec === "all") pool = [...BENCHMARK_CANDIDATES];
   else if (spec === "production") pool = BENCHMARK_CANDIDATES.filter(c => c.status === "production");
@@ -299,6 +309,27 @@ function selectCandidates(spec, glmEffort) {
           params: { ...c.params, reasoning_effort: effort },
         });
       }
+    } else if (
+      c.id === "moonshotai/kimi-k3.1-pro" &&
+      ["low", "high", "both"].includes(kimiEffort)
+    ) {
+      const efforts = kimiEffort === "both" ? ["low", "high"] : [kimiEffort];
+      for (const effort of efforts) {
+        out.push({
+          ...c,
+          label: `${c.label} [reasoning_effort=${effort}]`,
+          params: { ...c.params, reasoning_effort: effort },
+        });
+      }
+    } else if (
+      c.id === "nvidia/nemotron-3.5-lightning-30b-a3b" &&
+      nemotronBudget > 0
+    ) {
+      out.push({
+        ...c,
+        label: `${c.label} [reasoning_budget=${nemotronBudget}]`,
+        params: { ...c.params, reasoning_budget: nemotronBudget },
+      });
     } else {
       out.push(c);
     }
@@ -692,10 +723,15 @@ function rankByCategory(aggregates) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log("See header comment for usage. Key flags: --dry-run --models production|challenger|all|<ids> --prompts <ids>|all --reps N --warmup N --glm-effort low|high|both --timeout-ms N --output path --no-execute-code");
+    console.log("See header comment for usage. Key flags: --dry-run --models production|challenger|all|<ids> --prompts <ids>|all --reps N --warmup N --glm-effort low|high|both --kimi-effort low|high|both --nemotron-budget N --timeout-ms N --output path --no-execute-code");
     return;
   }
-  const candidates = selectCandidates(args.models, args.glmEffort);
+  const candidates = selectCandidates(
+    args.models,
+    args.glmEffort,
+    args.kimiEffort,
+    args.nemotronBudget
+  );
   const prompts = selectPrompts(args.prompts);
   const baseURL = (process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1").replace(/\/$/, "");
   const isLiveNvidia = /integrate\.api\.nvidia\.com/.test(baseURL);
@@ -708,6 +744,7 @@ async function main() {
     for (const c of candidates) console.log(`  - ${c.id} [${c.status}] params=${JSON.stringify(c.params)}`);
     console.log(`  prompts: ${prompts.map(p => p.id).join(", ")}`);
     console.log(`  warmup/candidate: ${args.warmup}, reps: ${args.reps}, timeout: ${args.timeoutMs}ms, executeCode: ${args.executeCode}`);
+    console.log(`  reasoning A/B: glm-effort=${args.glmEffort}, kimi-effort=${args.kimiEffort}, nemotron-budget=${args.nemotronBudget || "production"}`);
     console.log(`  code execution: Docker sandbox only (fail-closed if unavailable)`);
     console.log(`  total requests if run live: ${planRequests}`);
     console.log(`  runKind would be: ${runKind} (base URL ${baseURL})`);
