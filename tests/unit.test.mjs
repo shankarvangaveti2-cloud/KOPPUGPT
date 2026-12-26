@@ -378,6 +378,88 @@ test("auto routing regression table (intent over bare keywords)", () => {
   assert.equal(followUp.category, "coding");
 });
 
+test("auto routing: a topical math word alone is not a reasoning problem", () => {
+  const u = content => [{ role: "user", content }];
+  // Definitions/explanations of a math topic stay General; the same
+  // topic phrased as a problem routes to Reasoning.
+  assert.equal(classifyAutoRequest(u("What is probability?")).category, "general");
+  assert.equal(classifyAutoRequest(u("Explain statistics simply")).category, "general");
+  assert.equal(
+    classifyAutoRequest(u("Solve this probability problem: two dice are rolled")).category,
+    "reasoning"
+  );
+  assert.equal(
+    classifyAutoRequest(u("Calculate the determinant of the matrix")).category,
+    "reasoning"
+  );
+  // Ordinary technical questions must not be pulled into Reasoning.
+  assert.equal(classifyAutoRequest(u("What is Python used for?")).category, "general");
+  assert.equal(classifyAutoRequest(u("Help me understand recursion")).category, "general");
+});
+
+test("auto routing: difficult-analysis phrasing routes Reasoning", () => {
+  const u = content => [{ role: "user", content }];
+  assert.equal(
+    classifyAutoRequest(u("Compare and contrast two sorting algorithms")).category,
+    "reasoning"
+  );
+  assert.equal(
+    classifyAutoRequest(u("Analyze the trade-offs of microservices vs a monolith")).category,
+    "reasoning"
+  );
+  assert.equal(
+    classifyAutoRequest(u("Find the root cause of this intermittent failure")).category,
+    "reasoning"
+  );
+  // Ordinary explanation stays General.
+  assert.equal(classifyAutoRequest(u("Explain photosynthesis simply")).category, "general");
+});
+
+test("per-category env overrides apply to resolution and ignore invalid values", async () => {
+  const { resolveModel, resolveRequestedMode, AVAILABLE_MODELS } = await import(
+    "../lib/ai/models.ts"
+  );
+  const keys = [
+    "KOPPUGPT_CODING_REASONING_EFFORT",
+    "KOPPUGPT_CODING_REASONING_BUDGET",
+    "KOPPUGPT_CODING_MAX_TOKENS",
+    "KOPPUGPT_FAST_REASONING_BUDGET",
+  ];
+  const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+  try {
+    // Defaults are the allowlist values.
+    assert.equal(resolveModel("coding").reasoningEffort, "high");
+    assert.equal(resolveModel("coding").reasoningBudget, undefined);
+
+    process.env.KOPPUGPT_CODING_REASONING_EFFORT = "low";
+    process.env.KOPPUGPT_CODING_MAX_TOKENS = "4096";
+    process.env.KOPPUGPT_FAST_REASONING_BUDGET = "256";
+    assert.equal(resolveModel("coding").reasoningEffort, "low");
+    assert.equal(resolveModel("coding").maxTokens, 4096);
+    assert.equal(resolveModel("fast").reasoningBudget, 256);
+    // Model IDs never change.
+    assert.equal(resolveModel("coding").id, AVAILABLE_MODELS.coding.id);
+    // Manual and Auto resolution both pick the override up.
+    const manual = resolveRequestedMode("coding", [{ role: "user", content: "hi" }]);
+    assert.equal(manual.model.reasoningEffort, "low");
+    const auto = resolveRequestedMode("auto", [
+      { role: "user", content: "Write a Python function to sort a list" },
+    ]);
+    assert.equal(auto.model.reasoningEffort, "low");
+
+    // Invalid values are ignored (allowlist value retained).
+    process.env.KOPPUGPT_CODING_REASONING_EFFORT = "ultra";
+    process.env.KOPPUGPT_CODING_MAX_TOKENS = "-5";
+    assert.equal(resolveModel("coding").reasoningEffort, "high");
+    assert.equal(resolveModel("coding").maxTokens, AVAILABLE_MODELS.coding.maxTokens);
+  } finally {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
+
 test("benchmark candidates include challengers with documented params only", () => {
   const ids = BENCHMARK_CANDIDATES.map(c => c.id);
   for (const expected of [

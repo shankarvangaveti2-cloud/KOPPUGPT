@@ -7,6 +7,7 @@ import {
   attributionJson,
   AUTO_FALLBACK_CATEGORY,
   AVAILABLE_MODELS,
+  resolveModel,
   resolveRequestedMode,
   type AttributionContext,
   type ResolvedModel,
@@ -89,6 +90,23 @@ const AUTO_FIRST_CONTENT_TIMEOUT_MS = (() => {
     : undefined;
 })();
 
+// Early-streaming policy. The default path buffers upstream bytes until
+// the first VISIBLE content so Auto's single pre-content fallback can
+// still discard a reasoning-only/failed attempt. That safety has a cost:
+// the browser receives response headers only when visible content
+// exists. For an explicit manual model choice there is no fallback to
+// protect, so the response can be committed as soon as upstream headers
+// arrive and chunks forwarded immediately. Operators may also opt in to
+// early streaming for Auto ("all") - which sacrifices the pre-content
+// fallback - or restore the original behaviour everywhere ("off").
+//   KOPPUGPT_EARLY_STREAM=off|manual|all   (default: manual)
+const EARLY_STREAM = (() => {
+  const value = (process.env.KOPPUGPT_EARLY_STREAM ?? "manual")
+    .trim()
+    .toLowerCase();
+  return value === "all" || value === "off" ? value : "manual";
+})();
+
 // Hard cap on bytes buffered while waiting for first visible content.
 // Reasoning-only streams can be long; 512KB bounds pre-content memory
 // per request. Exceeding it before visible content is treated like a
@@ -144,16 +162,31 @@ export async function POST(request: NextRequest) {
   const receivedAt = Date.now();
   const overallDeadlineAt = receivedAt + UPSTREAM_OVERALL_TIMEOUT_MS;
 
+  // Phase timings (ms, all measured from request receipt unless noted).
+  // They separate APPLICATION overhead from PROVIDER latency so the
+  // two can never be confused in the logs: backendOverheadMs is the time
+  // from request receipt to the first upstream fetch starting, while
+  // upstreamResponseMs/firstChunkMs/firstContentMs are provider-side.
+  const phaseTimings: Record<string, number> = {};
+  // First byte enqueued downstream (undefined until the stream starts
+  // forwarding). Declared up front because logTiming() is also called on
+  // early-exit paths that precede the streaming section.
+  let firstForwardedMs: number | undefined;
+  let firstFetchStartMs: number | undefined;
+
   // Per-IP rate limiting first, so abusive traffic is shed before any
   // body parsing or upstream work. Redis-backed (shared across
   // serverless instances) when Upstash credentials are configured;
   // per-instance in-memory otherwise. See lib/security/rate-limit.ts.
+  const rateLimitStartedAt = Date.now();
   const rate = await checkRateLimit(getClientIp(request.headers));
+  phaseTimings.rateLimitMs = Date.now() - rateLimitStartedAt;
   if (!rate.success) {
     logChatTiming({
       outcome: "rate_limited",
       backend: rate.backend,
       retryAfterSeconds: rate.retryAfterSeconds,
+      ...phaseTimings,
     });
     return Response.json(
       {
@@ -174,18 +207,21 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const bodyReadStartedAt = Date.now();
   const bodyResult = await readBodyWithLimit(
     request,
     MAX_REQUEST_BODY_BYTES
   );
+  phaseTimings.bodyReadMs = Date.now() - bodyReadStartedAt;
   if (!bodyResult.ok) {
-    logChatTiming({ outcome: "body_too_large" });
+    logChatTiming({ outcome: "body_too_large", ...phaseTimings });
     return Response.json(
       { error: "Request body is too large." },
       { status: 413 }
     );
   }
 
+  const parseStartedAt = Date.now();
   let payload: unknown;
   try {
     payload = JSON.parse(bodyResult.text);
@@ -219,6 +255,8 @@ export async function POST(request: NextRequest) {
       { status: 400 }
     );
   }
+  // JSON parse + schema validation (request-processing overhead).
+  phaseTimings.parseMs = Date.now() - parseStartedAt;
 
   // Resolve the requested mode on the server. The client sends a mode
   // ("auto" or an allowlisted category); the actual NVIDIA model ID is
@@ -228,7 +266,9 @@ export async function POST(request: NextRequest) {
   // rejected outright. The single controlled Auto fallback below is
   // the only exception to "exactly the resolved model", and it is
   // disclosed in headers, logs, and attribution.
+  const routeStartedAt = Date.now();
   const resolved = resolveRequestedMode(body.model, parsed.data.messages);
+  phaseTimings.routeMs = Date.now() - routeStartedAt;
   if (!resolved) {
     return Response.json(
       { error: "Unknown model. Please choose a model and try again." },
@@ -237,6 +277,13 @@ export async function POST(request: NextRequest) {
   }
 
   const requestedMode = resolved.requestedMode;
+  // Early-stream policy for THIS request (see EARLY_STREAM above):
+  // manual choices commit as soon as upstream headers arrive; Auto keeps
+  // the pre-content pull so its single fallback stays safe unless the
+  // operator explicitly opted in with KOPPUGPT_EARLY_STREAM=all.
+  const earlyCommit =
+    EARLY_STREAM === "all" ||
+    (EARLY_STREAM === "manual" && requestedMode !== "auto");
   const autoRouted = resolved.autoRouted;
   const routeReason = resolved.routeReason;
   // `selectedModel`/`category` are mutable: the one controlled Auto
@@ -264,7 +311,9 @@ export async function POST(request: NextRequest) {
   // injected as its own system message only when the latest user turn
   // is about Shankar Vangaveti, so unrelated requests carry no
   // personal context and model routing/performance are unaffected.
+  const contextStartedAt = Date.now();
   const personalContext = selectPersonalContext(parsed.data.messages);
+  phaseTimings.contextMs = Date.now() - contextStartedAt;
   const systemMessages = [
     { role: "system", content: SYSTEM_PROMPT },
     ...(personalContext
@@ -389,6 +438,18 @@ export async function POST(request: NextRequest) {
       inputMessageCount: parsed.data.messages.length,
       inputChars,
       totalMs: Date.now() - receivedAt,
+      // Application-side phase timings (request receipt -> phase end),
+      // kept separate from the provider timings above. backendOverheadMs
+      // = receipt -> first upstream fetch start; firstByteForwardedMs =
+      // receipt -> first byte enqueued to the client.
+      ...phaseTimings,
+      ...(firstFetchStartMs !== undefined
+        ? { backendOverheadMs: firstFetchStartMs - receivedAt }
+        : {}),
+      ...(firstForwardedMs !== undefined
+        ? { firstByteForwardedMs: firstForwardedMs }
+        : {}),
+      ...(earlyCommit ? { earlyStream: true } : {}),
       ...extra,
     });
   };
@@ -405,7 +466,10 @@ export async function POST(request: NextRequest) {
     fallbackUsed = true;
     fallbackFromModelId = selectedModel.id;
     category = AUTO_FALLBACK_CATEGORY[category];
-    selectedModel = AVAILABLE_MODELS[category];
+    // Resolve through the allowlist (+ any operator A/B overrides) so a
+    // fallback lands on the same configuration a manual request to that
+    // category would use.
+    selectedModel = resolveModel(category) ?? AVAILABLE_MODELS[category];
   };
   const canFallback = (retryable: boolean) =>
     requestedMode === "auto" && !fallbackUsed && retryable && !clientCancelled;
@@ -579,8 +643,11 @@ export async function POST(request: NextRequest) {
       // Auto first-content budget for this attempt (env override wins
       // over the per-model budget; models without one - notably
       // difficult reasoning models - get no aggressive deadline).
+      // The first-content budget only makes sense while an attempt is
+      // still uncommitted (Auto pre-content buffering). Early streaming
+      // commits at headers, so there is no uncommitted attempt to abort.
       attemptFirstContentBudgetMs =
-        requestedMode === "auto"
+        !earlyCommit && requestedMode === "auto"
           ? (AUTO_FIRST_CONTENT_TIMEOUT_MS ??
             selectedModel.firstContentBudgetMs ??
             null)
@@ -596,6 +663,7 @@ export async function POST(request: NextRequest) {
       }
 
       const fetchStartedAt = Date.now();
+      if (firstFetchStartMs === undefined) firstFetchStartMs = fetchStartedAt;
       let fetchError: unknown;
       try {
         upstream = await fetch(
@@ -758,6 +826,19 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      // Early streaming: commit immediately and forward upstream chunks
+      // as they arrive. Used only where no pre-content Auto fallback is
+      // being protected (manual mode, or the explicit "all" opt-in), so
+      // there is no buffered attempt to discard. The stream below reads
+      // from the same reader; the client parser ignores reasoning deltas,
+      // so no internal reasoning is surfaced by the UI.
+      if (earlyCommit) {
+        activeReader = upstream!.body.getReader();
+        commitBuffered = [];
+        commitEnded = false;
+        break;
+      }
+
       // Pre-content pull: buffer until first visible content (or a
       // failure/end). Reasoning-only bytes do NOT commit the attempt.
       activeReader = upstream!.body.getReader();
@@ -878,10 +959,20 @@ export async function POST(request: NextRequest) {
     const reader = activeReader!;
     const stream = new ReadableStream({
       async start(destination) {
+        // First byte delivered downstream, measured from request receipt.
+        // Recorded once, on the first enqueue, for every path (buffered
+        // pre-content or immediate early streaming).
+        const enqueue = (chunk: Uint8Array) => {
+          if (firstForwardedMs === undefined) {
+            firstForwardedMs = Date.now() - receivedAt;
+          }
+          destination.enqueue(chunk);
+        };
+
         // Forward the exact buffered bytes first (order preserved),
         // then continue streaming the same upstream reader.
         for (const chunk of commitBuffered) {
-          destination.enqueue(chunk);
+          enqueue(chunk);
         }
 
         if (commitEnded) {
@@ -909,7 +1000,7 @@ export async function POST(request: NextRequest) {
             }
             armPhaseTimer(UPSTREAM_IDLE_TIMEOUT_MS, "idle");
             tapText(tapDecoder.decode(value, { stream: true }));
-            destination.enqueue(value);
+            enqueue(value);
           }
 
           tapText(tapDecoder.decode());

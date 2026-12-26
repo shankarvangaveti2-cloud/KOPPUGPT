@@ -109,6 +109,27 @@ const mock = http.createServer((req, res) => {
       return;
     }
 
+    if (text.includes("EARLYSTREAM") && json.model === "z-ai/glm-5.3-flash") {
+      // Reasoning-only prefix for ~900ms, then visible content. Lets the
+      // tests distinguish "committed at headers" from "committed at first
+      // visible content" by timing when response headers arrive.
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const tick = () =>
+        res.write(`data: ${JSON.stringify({ model: json.model, choices: [{ delta: { reasoning_content: "thinking " } }] })}\n\n`);
+      tick();
+      const iv = setInterval(tick, 50);
+      const stop = setTimeout(() => {
+        clearInterval(iv);
+        try {
+          res.write(`data: ${JSON.stringify({ model: json.model, choices: [{ delta: { content: "now visible" } }] })}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        } catch {}
+      }, 900);
+      res.on("close", () => { clearInterval(iv); clearTimeout(stop); });
+      return;
+    }
+
     if (text.includes("EMPTYGLM") && json.model === "z-ai/glm-5.3-flash") {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       res.end();
@@ -516,6 +537,28 @@ try {
         typeof t.firstContentMs === "number" &&
         typeof t.firstChunkMs === "number" &&
         t.modelId
+    )
+  );
+  check(
+    "timing log separates application overhead from provider latency",
+    successes.every(
+      t =>
+        typeof t.rateLimitMs === "number" &&
+        typeof t.bodyReadMs === "number" &&
+        typeof t.parseMs === "number" &&
+        typeof t.routeMs === "number" &&
+        typeof t.contextMs === "number" &&
+        typeof t.backendOverheadMs === "number" &&
+        typeof t.firstByteForwardedMs === "number" &&
+        t.backendOverheadMs <= t.totalMs &&
+        t.firstByteForwardedMs <= t.totalMs
+    ),
+    JSON.stringify(
+      successes.slice(0, 1).map(t => ({
+        backendOverheadMs: t.backendOverheadMs,
+        firstByteForwardedMs: t.firstByteForwardedMs,
+        totalMs: t.totalMs,
+      }))
     )
   );
   check("timing log never contains prompt content", !appLog.includes(sentinel));
@@ -1052,6 +1095,91 @@ try {
       `status=${res2.status} systems=${unrelatedSystems.length}`
     );
 
+    await stopApp();
+  }
+
+  // Phase H: early streaming. Manual mode commits as soon as upstream
+  // headers arrive (response headers well before the 900ms reasoning
+  // prefix ends); Auto keeps the pre-content pull so its fallback stays
+  // safe and headers wait for visible content. KOPPUGPT_EARLY_STREAM=all
+  // opts Auto into early streaming for operators who accept that trade.
+  {
+    const earlyBase = await startApp({ KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000" });
+    const marker = "EARLYSTREAM fix this bug in my code function";
+
+    const tManual = Date.now();
+    const resManual = await postChat(earlyBase, {
+      messages: [{ role: "user", content: marker }],
+      model: "coding",
+    });
+    const manualHeadersMs = Date.now() - tManual;
+    const bodyManual = await resManual.text();
+    check(
+      "manual early stream: response headers arrive before visible content",
+      resManual.status === 200 && manualHeadersMs < 800,
+      `headersMs=${manualHeadersMs}`
+    );
+    check(
+      "manual early stream: reasoning prefix and content forwarded intact",
+      bodyManual.includes("reasoning_content") && bodyManual.includes("now visible")
+    );
+
+    const tAuto = Date.now();
+    const resAuto = await postChat(earlyBase, {
+      messages: [{ role: "user", content: marker }],
+      model: "auto",
+    });
+    const autoHeadersMs = Date.now() - tAuto;
+    const bodyAuto = await resAuto.text();
+    check(
+      "auto default: pre-content buffering waits for visible content",
+      resAuto.status === 200 &&
+        autoHeadersMs >= 800 &&
+        resAuto.headers.get("x-shankargpt-category") === "coding",
+      `headersMs=${autoHeadersMs}`
+    );
+    check("auto default: content intact", bodyAuto.includes("now visible"));
+    await stopApp();
+
+    const allBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+      KOPPUGPT_EARLY_STREAM: "all",
+    });
+    const tAll = Date.now();
+    const resAll = await postChat(allBase, {
+      messages: [{ role: "user", content: marker }],
+      model: "auto",
+    });
+    const allHeadersMs = Date.now() - tAll;
+    const bodyAll = await resAll.text();
+    check(
+      "KOPPUGPT_EARLY_STREAM=all: auto commits at headers",
+      resAll.status === 200 && allHeadersMs < 800 && bodyAll.includes("now visible"),
+      `headersMs=${allHeadersMs}`
+    );
+    await new Promise(r => setTimeout(r, 300));
+    check(
+      "early-stream requests are labelled in the timing log",
+      appLog.includes('"earlyStream":true')
+    );
+    await stopApp();
+
+    const offBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+      KOPPUGPT_EARLY_STREAM: "off",
+    });
+    const tOff = Date.now();
+    const resOff = await postChat(offBase, {
+      messages: [{ role: "user", content: marker }],
+      model: "coding",
+    });
+    const offHeadersMs = Date.now() - tOff;
+    await resOff.text();
+    check(
+      "KOPPUGPT_EARLY_STREAM=off: manual keeps pre-content buffering",
+      resOff.status === 200 && offHeadersMs >= 800,
+      `headersMs=${offHeadersMs}`
+    );
     await stopApp();
   }
 } catch (error) {
