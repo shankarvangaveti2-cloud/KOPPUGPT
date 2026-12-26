@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { aiConfig } from "@/lib/ai/config";
 import { SYSTEM_PROMPT } from "@/lib/ai/prompts";
+import { selectPersonalContext } from "@/lib/ai/personal-context";
 import {
   attributionHeaders,
   attributionJson,
@@ -258,6 +259,18 @@ export async function POST(request: NextRequest) {
     fallbackFromModelId,
   });
   const headersNow = () => attributionHeaders(selectedModel, attribution());
+
+  // Relevance-selected personal context (lib/ai/personal-context.ts):
+  // injected as its own system message only when the latest user turn
+  // is about Shankar Vangaveti, so unrelated requests carry no
+  // personal context and model routing/performance are unaffected.
+  const personalContext = selectPersonalContext(parsed.data.messages);
+  const systemMessages = [
+    { role: "system", content: SYSTEM_PROMPT },
+    ...(personalContext
+      ? [{ role: "system", content: personalContext }]
+      : []),
+  ];
 
   const inputChars = parsed.data.messages.reduce(
     (sum, message) => sum + message.content.length,
@@ -597,7 +610,7 @@ export async function POST(request: NextRequest) {
             body: JSON.stringify({
               model: selectedModel.id,
               messages: [
-                { role: "system", content: SYSTEM_PROMPT },
+                ...systemMessages,
                 ...parsed.data.messages,
               ],
               temperature: 0.6,

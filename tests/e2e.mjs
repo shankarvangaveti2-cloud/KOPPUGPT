@@ -983,6 +983,77 @@ try {
     );
     await stopApp();
   }
+
+  // Phase G: personal-context injection (lib/ai/personal-context.ts).
+  // A question about Shankar's personality must add a personal-context
+  // system message upstream containing personality facts (and ONLY the
+  // relevant sections); an unrelated question must add none.
+  {
+    const pcBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+    });
+
+    const before = receivedBodies.length;
+    const res = await postChat(pcBase, {
+      messages: [
+        { role: "user", content: "Describe Shankar's personality." },
+      ],
+      model: "general",
+    });
+    await res.text();
+    const upstreamMessages =
+      receivedBodies[receivedBodies.length - 1]?.messages || [];
+    const systemContents = upstreamMessages
+      .filter(m => m.role === "system")
+      .map(m => m.content);
+    const personal = systemContents.find(c =>
+      c.startsWith(
+        "PERSONAL CONTEXT ABOUT SHANKAR VANGAVETI (relevant sections only)"
+      )
+    );
+    check(
+      "personal context: injected for personality question",
+      res.status === 200 &&
+        receivedBodies.length > before &&
+        Boolean(personal) &&
+        personal.includes("Ballaladeva") &&
+        personal.includes("Iron Man"),
+      `status=${res.status} systems=${systemContents.length}`
+    );
+    check(
+      "personal context: only relevant sections (no Instagram leak)",
+      Boolean(personal) && !personal.includes("shankarpawan8263"),
+      personal ? "" : "no personal context message"
+    );
+    check(
+      "personal context: main system prompt still present first",
+      systemContents[0]?.includes("You are ShankarGPT") === true,
+      systemContents[0]?.slice(0, 40)
+    );
+
+    const res2 = await postChat(pcBase, {
+      messages: [{ role: "user", content: "Write a haiku about autumn." }],
+      model: "general",
+    });
+    await res2.text();
+    const unrelatedMessages =
+      receivedBodies[receivedBodies.length - 1]?.messages || [];
+    const unrelatedSystems = unrelatedMessages
+      .filter(m => m.role === "system")
+      .map(m => m.content);
+    check(
+      "personal context: not injected for unrelated question",
+      res2.status === 200 &&
+        !unrelatedSystems.some(c =>
+          c.startsWith(
+            "PERSONAL CONTEXT ABOUT SHANKAR VANGAVETI (relevant sections only)"
+          )
+        ),
+      `status=${res2.status} systems=${unrelatedSystems.length}`
+    );
+
+    await stopApp();
+  }
 } catch (error) {
   failures += 1;
   console.error("E2E ERROR:", error);

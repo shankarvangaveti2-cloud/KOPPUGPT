@@ -10,6 +10,9 @@ const { classifyAutoRequest, resolveRequestedMode } = await import(
   "../lib/ai/models.ts"
 );
 const { SYSTEM_PROMPT } = await import("../lib/ai/prompts.ts");
+const { selectPersonalSections, selectPersonalContext } = await import(
+  "../lib/ai/personal-context.ts"
+);
 const { chatRequestSchema, MAX_TOTAL_INPUT_CHARS } = await import(
   "../lib/security/validation.ts"
 );
@@ -407,6 +410,80 @@ test("system prompt keeps identity but has no name-triggered special rules", () 
   assert.equal(SYSTEM_PROMPT.toLowerCase().includes("kuthalo"), false);
   assert.equal(SYSTEM_PROMPT.includes("Badri"), false);
   assert.equal(SYSTEM_PROMPT.includes("Jashwanth"), false);
+});
+
+test("system prompt instructs personal-context use without refusal", () => {
+  assert.ok(SYSTEM_PROMPT.includes("PERSONAL CONTEXT ABOUT SHANKAR VANGAVETI"));
+  assert.ok(SYSTEM_PROMPT.includes("primary source"));
+  assert.ok(SYSTEM_PROMPT.includes("Iron Man/Tony Stark"));
+  assert.ok(SYSTEM_PROMPT.includes("Ballaladeva"));
+});
+
+test("personal context selection: the 12 specified questions", () => {
+  const sections = q => selectPersonalSections([{ role: "user", content: q }]);
+  const has = (q, ...ids) => ids.every(id => sections(q)?.includes(id));
+
+  assert.ok(has("Tell me about Shankar.", "identity"));
+  assert.ok(has("Describe Shankar's personality.", "personality", "character"));
+  assert.ok(has("Is Shankar creative and ambitious?", "personality", "ambitions"));
+  assert.ok(has("What are his strengths and weaknesses?", "personality"));
+  assert.ok(
+    has("Explain the Iron Man and Ballaladeva comparisons.", "character", "personality")
+  );
+  assert.ok(has("What makes Shankar different?", "personality"));
+  assert.ok(has("What are his biggest ambitions?", "ambitions"));
+  assert.deepEqual(sections("What is ShankarGPT?"), ["project-shankargpt"]);
+  assert.ok(has("What is his educational background?", "education"));
+  assert.equal(sections("Tell me everything about Shankar.").length, 11);
+  assert.ok(has("Is Shankar lazy?", "personality"));
+  assert.ok(has("What does he want to build in the future?", "ambitions"));
+});
+
+test("personal context selection: indirect phrasings and follow-ups", () => {
+  const sections = q => selectPersonalSections([{ role: "user", content: q }]);
+  const has = (q, ...ids) => ids.every(id => sections(q)?.includes(id));
+
+  assert.ok(has("What kind of person is he?", "personality"));
+  assert.ok(has("What makes him unique?", "personality"));
+  assert.ok(has("What motivates him?", "ambitions"));
+  assert.ok(has("What is his mindset?", "personality"));
+  assert.ok(has("Is he like Tony Stark?", "character"));
+  assert.ok(has("What is his Instagram?", "instagram"));
+  assert.ok(has("Who created ShankarGPT?", "identity", "project-shankargpt"));
+  assert.ok(has("What is REVOLVE CODE?", "project-revolve"));
+  assert.ok(has("What is NextByte?", "project-nextbyte"));
+  assert.ok(has("How many Instagram reels has he saved?", "project-nextbyte"));
+
+  const followUp = selectPersonalSections([
+    { role: "user", content: "Describe Shankar's personality" },
+    { role: "assistant", content: "..." },
+    { role: "user", content: "And his weaknesses?" },
+  ]);
+  assert.ok(followUp?.includes("personality"));
+});
+
+test("personal context selection: unrelated turns get nothing", () => {
+  const sections = q => selectPersonalSections([{ role: "user", content: q }]);
+  assert.equal(sections("Write a haiku about autumn."), null);
+  assert.equal(sections("Explain quantum computing."), null);
+  assert.equal(sections("Fix this Python bug: index out of range"), null);
+  assert.equal(sections("What is the capital of France?"), null);
+});
+
+test("personal context rendering includes only selected sections", () => {
+  const text = selectPersonalContext([
+    { role: "user", content: "What is his Instagram?" },
+  ]);
+  assert.ok(text.includes("@shankarpawan8263"));
+  assert.equal(text.includes("REVOLVE CODE"), false);
+  assert.equal(text.includes("Ballaladeva"), false);
+
+  const personality = selectPersonalContext([
+    { role: "user", content: "Describe Shankar's personality." },
+  ]);
+  assert.ok(personality.includes("Iron Man"));
+  assert.ok(personality.includes("Ballaladeva"));
+  assert.equal(personality.includes("shankarpawan8263"), false);
 });
 
 test("routing attribution fields survive export/import round trip", async () => {
