@@ -278,12 +278,6 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .code-copy{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--muted);font:10px 'Geist Mono',monospace;cursor:pointer;padding:2px 4px}
 .code-copy:hover{color:var(--text)}
 
-/* Model transparency: per-response model attribution, quiet by default. */
-.model-info{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
-.model-info-toggle{font-family:'Geist Mono',monospace;letter-spacing:.02em}
-.model-id{font:10px 'Geist Mono',monospace;color:var(--muted);background:var(--surface2);padding:3px 7px;border-radius:5px;overflow-wrap:anywhere}
-.model-info-kind{font-size:10px;color:var(--faint)}
-
 /* ---- Composer -------------------------------------------------------- */
 .composer-zone{padding:14px 24px 16px;flex-shrink:0;background:linear-gradient(0deg,var(--panel) 82%,transparent)}
 .composer{

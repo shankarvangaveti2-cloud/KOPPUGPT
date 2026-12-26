@@ -616,9 +616,46 @@ test("routing attribution fields survive export/import round trip", async () => 
 // --- Benchmark sandbox security (scripts/benchmark-sandbox.mjs) -------
 const { buildDockerArgs, checkSandboxAvailable, runCodeInSandbox, SANDBOX_UNAVAILABLE } =
   await import("../scripts/benchmark-sandbox.mjs");
-const { readdirSync } = await import("node:fs");
+const { readdirSync, readFileSync } = await import("node:fs");
 const { tmpdir } = await import("node:os");
 const pathMod = await import("node:path");
+
+test("assistant messages render no model name or model-details UI", async () => {
+  const source = readFileSync(
+    pathMod.join(process.cwd(), "app", "page.tsx"),
+    "utf8"
+  );
+
+  // User-facing model attribution was removed. The underlying metadata is
+  // still collected and persisted internally (debugging/benchmarking/
+  // export), so only the display markers must be gone.
+  for (const marker of [
+    "Reported by NVIDIA",
+    "Resolved by ShankarGPT",
+    "Auto fallback used",
+    "Reveal model details",
+    "model-info-toggle",
+    "model-info-kind",
+    "isModelExpanded",
+    "onToggleModel",
+  ]) {
+    assert.equal(
+      source.includes(marker),
+      false,
+      `model-info UI marker still present: ${marker}`
+    );
+  }
+
+  // Message actions and the top model selector are untouched.
+  assert.ok(source.includes("onCopy={copy}"));
+  assert.ok(source.includes("onRegenerate={regenerate}"));
+  assert.ok(source.includes("onEditUser={editAndResend}"));
+  assert.ok(source.includes('aria-label="Choose ShankarGPT model"'));
+
+  // Internal metadata plumbing remains.
+  assert.ok(source.includes("reportedModelId"));
+  assert.ok(source.includes("fallbackUsed"));
+});
 
 test("sandbox docker args are locked down and contain no secrets", () => {
   const args = buildDockerArgs({
