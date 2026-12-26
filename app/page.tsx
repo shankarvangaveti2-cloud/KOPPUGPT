@@ -1,11 +1,11 @@
 "use client";
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import {
   ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, Compass, Copy,
   FolderPlus, Hammer, Menu, MessageSquarePlus, Moon, MoreHorizontal,
-  Pencil, Plus, RotateCw, Search, Settings2, Sparkles, Square, Sun,
+  Pencil, Pin, PinOff, Plus, RotateCw, Search, Settings2, Sparkles, Square, Sun,
   Trash2, X, Zap
 } from "lucide-react";
 import PlasmaCore from "@/components/PlasmaCore";
@@ -372,6 +372,13 @@ export default function Home() {
   const [folderName, setFolderName] = useState("");
   const [showFolderInput, setShowFolderInput] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
+  // Conversation actions menu / inline rename / delete confirmation.
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDelete, setConfirmDelete] =
+    useState<Conversation | "all" | null>(null);
+  const [toast, setToast] = useState("");
 
   // One AbortController per in-flight conversation (keyed by conversation
   // id), so stopping or finishing one request can never cancel or clear
@@ -405,6 +412,11 @@ export default function Home() {
   // persist() calls (e.g. a rename landing while a stream settles)
   // cannot complete out of order and overwrite newer state.
   const persistQueueRef = useRef(new Map<string, Promise<unknown>>());
+  const menuTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
+  const confirmDeleteRef = useRef<Conversation | "all" | null>(null);
+  const openMenuIdRef = useRef<string | null>(null);
+  const renameCancelRef = useRef(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const active = conversations.find(c => c.id === activeId) || null;
 
@@ -485,6 +497,33 @@ export default function Home() {
   }, [conversations]);
 
   useEffect(() => {
+    confirmDeleteRef.current = confirmDelete;
+  }, [confirmDelete]);
+
+  useEffect(() => {
+    openMenuIdRef.current = openMenuId;
+  }, [openMenuId]);
+
+  // Close the conversation actions menu on any outside click.
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (!t?.closest(`[data-conv-menu="${openMenuId}"]`)) {
+        setOpenMenuId(null);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [openMenuId]);
+
+  const showToast = (message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(""), 2800);
+  };
+
+  useEffect(() => {
     activeIdRef.current = activeId;
   }, [activeId]);
 
@@ -541,6 +580,18 @@ export default function Home() {
       }
 
       if (e.key === "Escape") {
+        // Priority: delete confirmation first, then the actions menu
+        // (returning focus to its trigger), then other surfaces.
+        if (confirmDeleteRef.current) {
+          setConfirmDelete(null);
+          return;
+        }
+        if (openMenuIdRef.current) {
+          const id = openMenuIdRef.current;
+          setOpenMenuId(null);
+          menuTriggerRefs.current.get(id)?.focus();
+          return;
+        }
         setSettingsOpen(false);
         setMobileMenu(false);
         return;
@@ -1241,21 +1292,100 @@ export default function Home() {
     []
   );
 
-  const remove = async (id: string) => {
-    if (!window.confirm("Permanently delete this conversation?")) return;
-
+  const remove = async (id: string): Promise<boolean> => {
     // Cancel any in-flight generation for this conversation and
     // invalidate its callbacks; otherwise the finishing stream would
-    // persist it back to IndexedDB after deletion.
+    // persist it back to IndexedDB after deletion. Unrelated
+    // conversations' streams are untouched.
     invalidateRequest(id);
 
-    await deleteConversation(id);
+    try {
+      await deleteConversation(id);
+    } catch {
+      setNotice(
+        "That conversation could not be deleted from local storage."
+      );
+      return false;
+    }
 
     setConversations(p => p.filter(c => c.id !== id));
 
     if (activeId === id) {
       setActiveId(null);
     }
+    return true;
+  };
+
+  const cancelDelete = () => {
+    const target = confirmDeleteRef.current;
+    setConfirmDelete(null);
+    if (target && target !== "all") {
+      requestAnimationFrame(() =>
+        menuTriggerRefs.current.get(target.id)?.focus()
+      );
+    }
+  };
+
+  const confirmDeletion = async () => {
+    if (!confirmDeleteRef.current) return;
+
+    if (confirmDeleteRef.current === "all") {
+      invalidateAllRequests();
+      try {
+        // Single transaction across both stores (see storage.ts).
+        await clearDatabase();
+      } catch {
+        setNotice("Local data could not be cleared.");
+        return;
+      }
+      await refresh();
+      setActiveId(null);
+      setSettingsOpen(false);
+      setConfirmDelete(null);
+      showToast("All local data deleted");
+      return;
+    }
+
+    const id = confirmDeleteRef.current.id;
+    if (await remove(id)) {
+      setConfirmDelete(null);
+      setOpenMenuId(prev => (prev === id ? null : prev));
+      showToast("Conversation deleted");
+    }
+  };
+
+  // Keep Tab focus inside the confirmation dialog.
+  const trapConfirmFocus = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (e.key !== "Tab") return;
+    const focusable = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>("button")
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  // Arrow-key navigation inside the conversation actions menu.
+  const menuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>("[data-menu-item]")
+    );
+    if (items.length === 0) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    e.preventDefault();
+    const next =
+      e.key === "ArrowDown"
+        ? items[(idx + 1) % items.length]
+        : items[(idx - 1 + items.length) % items.length];
+    next?.focus();
   };
 
   // Rename/pin merge onto the LATEST rendered conversation rather than
@@ -1264,13 +1394,13 @@ export default function Home() {
   const latestConversation = (c: Conversation) =>
     conversationsRef.current.find(x => x.id === c.id) ?? c;
 
-  const rename = async (c: Conversation) => {
-    const title = window.prompt("Conversation title", c.title);
-
-    if (title?.trim()) {
+  const commitRename = async (c: Conversation) => {
+    const title = renameDraft.trim().slice(0, 80);
+    setRenamingId(null);
+    if (title && title !== c.title) {
       await persist({
         ...latestConversation(c),
-        title: title.trim().slice(0, 80),
+        title,
         updatedAt: now()
       });
     }
@@ -1476,33 +1606,119 @@ export default function Home() {
                     activeId === c.id ? "selected" : ""
                   }`}
                   key={c.id}
+                  data-conv-menu={c.id}
                 >
-                  <button
-                    className="conversation-open"
-                    onClick={() => {
-                      setActiveId(c.id);
-                      setMobileMenu(false);
-                    }}
-                  >
-                    <MessageSquarePlus size={15} />
-                    <span>{c.title}</span>
-                  </button>
+                  {renamingId === c.id ? (
+                    <form
+                      className="rename-form"
+                      onSubmit={e => {
+                        e.preventDefault();
+                        void commitRename(c);
+                      }}
+                    >
+                      <input
+                        value={renameDraft}
+                        autoFocus
+                        onChange={e => setRenameDraft(e.target.value)}
+                        onFocus={e => e.target.select()}
+                        onBlur={() => {
+                          if (!renameCancelRef.current) {
+                            void commitRename(c);
+                          }
+                          renameCancelRef.current = false;
+                        }}
+                        onKeyDown={e => {
+                          if (e.key === "Escape") {
+                            renameCancelRef.current = true;
+                            setRenamingId(null);
+                          }
+                        }}
+                        aria-label="Conversation title"
+                      />
+                    </form>
+                  ) : (
+                    <>
+                      <button
+                        className="conversation-open"
+                        onClick={() => {
+                          setActiveId(c.id);
+                          setMobileMenu(false);
+                        }}
+                      >
+                        <MessageSquarePlus size={15} />
+                        <span>{c.title}</span>
+                      </button>
 
-                  <button
-                    className="more-button"
-                    aria-label="Conversation actions"
-                    onClick={() => {
-                      const action = window.prompt(
-                        "Type: rename, pin, delete"
-                      );
+                      <button
+                        className="more-button"
+                        ref={el => {
+                          if (el) menuTriggerRefs.current.set(c.id, el);
+                          else menuTriggerRefs.current.delete(c.id);
+                        }}
+                        aria-haspopup="menu"
+                        aria-expanded={openMenuId === c.id}
+                        aria-label={`Conversation actions for ${c.title}`}
+                        onClick={() =>
+                          setOpenMenuId(prev => (prev === c.id ? null : c.id))
+                        }
+                      >
+                        <MoreHorizontal size={16} />
+                      </button>
 
-                      if (action === "rename") rename(c);
-                      if (action === "pin") togglePin(c);
-                      if (action === "delete") remove(c.id);
-                    }}
-                  >
-                    <MoreHorizontal size={16} />
-                  </button>
+                      {openMenuId === c.id && (
+                        <div
+                          className="conv-menu"
+                          role="menu"
+                          aria-label={`Actions for ${c.title}`}
+                          onKeyDown={menuKeyDown}
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="conv-menu-item"
+                            data-menu-item
+                            autoFocus
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              setRenameDraft(c.title);
+                              setRenamingId(c.id);
+                            }}
+                          >
+                            <Pencil size={14} /> Rename
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="conv-menu-item"
+                            data-menu-item
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              void togglePin(c);
+                            }}
+                          >
+                            {c.pinned ? (
+                              <PinOff size={14} />
+                            ) : (
+                              <Pin size={14} />
+                            )}
+                            {c.pinned ? "Unpin" : "Pin"}
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="conv-menu-item danger"
+                            data-menu-item
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              setConfirmDelete(c);
+                            }}
+                          >
+                            <Trash2 size={14} /> Delete
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               ))
             )}
@@ -1937,23 +2153,7 @@ export default function Home() {
 
               <button
                 className="danger-button"
-                onClick={async () => {
-                  if (
-                    window.confirm(
-                      "Delete all local conversations and folders? This cannot be undone."
-                    )
-                  ) {
-                    invalidateAllRequests();
-
-                    // Single transaction across both stores: clearing
-                    // either completes fully or not at all.
-                    await clearDatabase();
-
-                    await refresh();
-                    setActiveId(null);
-                    setSettingsOpen(false);
-                  }
-                }}
+                onClick={() => setConfirmDelete("all")}
               >
                 <Trash2 size={14} />
                 Clear all local data
@@ -1964,6 +2164,64 @@ export default function Home() {
               ShankarGPT · Version 1.0.0 · Think beyond answers.
             </div>
           </section>
+        </div>
+      )}
+
+      {confirmDelete && (
+        <div
+          className="modal-backdrop confirm-backdrop"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget) cancelDelete();
+          }}
+        >
+          <section
+            className="confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="confirm-delete-title"
+            aria-describedby="confirm-delete-desc"
+            onKeyDown={trapConfirmFocus}
+          >
+            <div className="confirm-icon" aria-hidden="true">
+              <Trash2 size={19} />
+            </div>
+            <h2 id="confirm-delete-title">
+              {confirmDelete === "all"
+                ? "Delete all local data?"
+                : "Delete conversation?"}
+            </h2>
+            <p id="confirm-delete-desc">
+              {confirmDelete === "all"
+                ? "All local conversations and folders will be permanently deleted. This action cannot be undone."
+                : "This conversation and all its messages will be permanently deleted. This action cannot be undone."}
+            </p>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="setting-action confirm-cancel"
+                autoFocus
+                onClick={cancelDelete}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="confirm-delete"
+                onClick={() => void confirmDeletion()}
+              >
+                <Trash2 size={14} />
+                {confirmDelete === "all"
+                  ? "Delete all data"
+                  : "Delete conversation"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {toast && (
+        <div className="toast" role="status">
+          <Check size={14} /> {toast}
         </div>
       )}
     </main>

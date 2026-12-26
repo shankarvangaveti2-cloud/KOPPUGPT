@@ -783,3 +783,77 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
   .welcome-orbit::after { animation: none; }
   .starter-card, .starter-card-arrow { transition: none; }
 }
+
+/* === Conversation actions menu, inline rename, delete confirmation === */
+.conversation-link{position:relative}
+.conv-menu{
+  position:absolute;top:calc(100% - 2px);right:6px;min-width:188px;z-index:40;
+  padding:6px;background:var(--surface);border:1px solid var(--line);
+  border-radius:13px;box-shadow:var(--shadow);
+  animation:menuIn .16s cubic-bezier(.22,1,.36,1) both;
+}
+@keyframes menuIn{from{opacity:0;transform:translateY(-4px) scale(.98)}to{opacity:1;transform:none}}
+.conv-menu-item{
+  display:flex;align-items:center;gap:9px;width:100%;padding:8px 10px;
+  border:0;background:transparent;border-radius:8px;
+  font-size:12px;color:var(--text);text-align:left;
+  transition:background .13s ease;
+}
+.conv-menu-item:hover,.conv-menu-item:focus-visible{background:var(--surface2)}
+.conv-menu-item.danger{color:var(--danger)}
+.conv-menu-item.danger:hover,.conv-menu-item.danger:focus-visible{
+  background:color-mix(in srgb,var(--danger) 12%,transparent);
+}
+.rename-form{flex:1;display:flex;min-width:0;padding:3px 5px}
+.rename-form input{
+  width:100%;min-width:0;background:var(--surface2);color:var(--text);
+  border:1px solid color-mix(in srgb,var(--accent) 55%,transparent);
+  border-radius:8px;padding:6px 8px;font-size:12px;outline:0;
+}
+
+.confirm-backdrop{background:rgba(4,6,12,.55);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.confirm-modal{
+  width:min(400px,100%);background:var(--panel);border:1px solid var(--line);
+  border-radius:18px;padding:26px 24px 20px;box-shadow:var(--shadow);
+  animation:heroIn .28s cubic-bezier(.22,1,.36,1) both;
+}
+.confirm-icon{
+  width:42px;height:42px;border-radius:12px;display:grid;place-items:center;
+  background:color-mix(in srgb,var(--danger) 13%,transparent);color:var(--danger);
+  margin-bottom:16px;
+}
+.confirm-modal h2{
+  font-size:19px;font-weight:650;letter-spacing:-.02em;margin:0 0 8px;color:var(--text);
+}
+.confirm-modal p{
+  font-size:13px;line-height:1.65;color:var(--muted);margin:0 0 22px;
+}
+.confirm-actions{display:flex;justify-content:flex-end;gap:10px}
+.confirm-cancel{padding:9px 16px;border-radius:10px;font-size:12px}
+.confirm-delete{
+  display:inline-flex;align-items:center;gap:7px;border:0;border-radius:10px;
+  background:var(--danger);color:#fff;padding:9px 16px;
+  font-size:12px;font-weight:600;transition:filter .15s ease,transform .15s ease;
+}
+.confirm-delete:hover{filter:brightness(1.07)}
+.confirm-delete:active{transform:scale(.98)}
+
+.toast{
+  position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:60;
+  display:flex;align-items:center;gap:8px;max-width:calc(100vw - 32px);
+  background:var(--surface2);color:var(--text);border:1px solid var(--line);
+  padding:10px 16px;border-radius:100px;font-size:12px;font-weight:500;
+  box-shadow:var(--shadow);animation:toastIn .25s cubic-bezier(.22,1,.36,1) both;
+}
+.toast svg{color:#60C69A;flex-shrink:0}
+@keyframes toastIn{from{opacity:0;transform:translate(-50%,8px)}to{opacity:1;transform:translate(-50%,0)}}
+
+@media(max-width:760px){
+  .confirm-modal{padding:22px 18px 16px}
+  .confirm-actions{flex-direction:column-reverse}
+  .confirm-actions button{width:100%;justify-content:center;min-height:44px}
+  .toast{bottom:16px}
+}
+@media(prefers-reduced-motion:reduce){
+  .conv-menu,.confirm-modal,.toast{animation:none}
+}
