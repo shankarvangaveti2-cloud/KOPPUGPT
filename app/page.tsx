@@ -1602,81 +1602,118 @@ export default function Home() {
           }}
         >
           {!active ? (
-            <div className="welcome-wrap">
-
-              <div className="eyebrow hero-in">
-                <span className="eyebrow-line" />
-                <span suppressHydrationWarning>{greeting} · ShankarGPT</span>
-                <span className="eyebrow-line" />
+            <div className="welcome-wrap welcome-v2">
+              <div className="welcome-kicker hero-in">
+                <span className="welcome-live-dot" aria-hidden="true" />
+                <span suppressHydrationWarning>
+                  {greeting} <span aria-hidden="true">·</span> YOUR SPACE TO THINK
+                </span>
               </div>
 
               <div
-                className="welcome-symbol hero-in"
-                style={{ animationDelay: "90ms" }}
+                className="welcome-orbit hero-in"
+                style={{ animationDelay: "80ms" }}
+                aria-hidden="true"
               >
                 <PlasmaCore state={coreState} variant="hero" theme={theme} />
               </div>
 
-              <h1 className="hero-in" style={{ animationDelay: "180ms" }}>
-                Think beyond{" "}
-                <em className="headline-accent">answers.</em>
-              </h1>
-
-              <p
-                className="welcome-sub hero-in"
-                style={{ animationDelay: "260ms" }}
+              <div
+                className="welcome-heading hero-in"
+                style={{ animationDelay: "160ms" }}
               >
-                Explore ideas. Solve problems. Create what comes next.
-              </p>
-
-              <div className="suggestion-grid hero-in" style={{ animationDelay: "340ms" }}>
-                {[
-                  {
-                    title: "Learn something",
-                    prompt:
-                      "Teach me something fascinating in a simple, memorable way.",
-                    Icon: BookOpen,
-                  },
-                  {
-                    title: "Build something",
-                    prompt: "Help me build something from scratch, step by step.",
-                    Icon: Hammer,
-                  },
-                  {
-                    title: "Explore ideas",
-                    prompt: "Research a topic and map out the key ideas.",
-                    Icon: Compass,
-                  },
-                  {
-                    title: "Create something",
-                    prompt:
-                      "Help me create something original — a story, a plan, or a piece of writing.",
-                    Icon: Sparkles,
-                  },
-                ].map(({ title, prompt, Icon }) => (
-                  <button
-                    className="suggestion"
-                    key={title}
-                    onClick={() => send(prompt)}
-                  >
-                    <span className="suggestion-icon">
-                      <Icon size={16} />
-                    </span>
-                    <span>
-                      <strong>{title}</strong>
-                      <small>{prompt}</small>
-                    </span>
-                    <ArrowUp size={15} />
-                  </button>
-                ))}
+                <h1>
+                  What will you
+                  <br />
+                  figure out <em>today?</em>
+                </h1>
+                <p className="welcome-sub">
+                  Learn something difficult. Build something useful. Turn a
+                  half-formed thought into your next big idea.
+                </p>
               </div>
 
-              <div className="welcome-foot hero-in" style={{ animationDelay: "420ms" }}>
+              <section
+                className="starter-section hero-in"
+                style={{ animationDelay: "260ms" }}
+                aria-label="Suggested ways to get started"
+              >
+                <div className="starter-section-head">
+                  <span>EXPLORE YOUR POSSIBILITIES</span>
+                  <span>Choose a starting point</span>
+                </div>
+
+                <div className="starter-grid">
+                  {[
+                    {
+                      label: "01 / LEARN",
+                      title: "Understand anything",
+                      description: "Make complex topics feel simple.",
+                      prompt:
+                        "Teach me a difficult concept in simple language, using examples and a short quiz to test my understanding.",
+                      Icon: BookOpen,
+                    },
+                    {
+                      label: "02 / BUILD",
+                      title: "Bring an idea to life",
+                      description: "Turn an idea into a real project.",
+                      prompt:
+                        "Help me build a practical project from scratch. Start with an achievable plan, required tools, and step-by-step instructions.",
+                      Icon: Hammer,
+                    },
+                    {
+                      label: "03 / THINK",
+                      title: "Solve a challenge",
+                      description: "Break down problems and explore solutions.",
+                      prompt:
+                        "Help me solve a challenging problem. Break it into smaller parts, compare possible approaches, and explain the solution.",
+                      Icon: Compass,
+                    },
+                    {
+                      label: "04 / CREATE",
+                      title: "Create something original",
+                      description: "Explore ideas, writing and possibilities.",
+                      prompt:
+                        "Help me create something original. Suggest three distinctive ideas and help me develop the strongest one.",
+                      Icon: Sparkles,
+                    },
+                  ].map(({ label, title, description, prompt, Icon }) => (
+                    <button
+                      type="button"
+                      className="starter-card"
+                      key={label}
+                      aria-label={`Start: ${title}`}
+                      onClick={() => send(prompt)}
+                    >
+                      <span className="starter-card-icon" aria-hidden="true">
+                        <Icon size={19} strokeWidth={1.7} />
+                      </span>
+
+                      <span className="starter-card-copy">
+                        <small>{label}</small>
+                        <strong>{title}</strong>
+                        <span>{description}</span>
+                      </span>
+
+                      <span className="starter-card-arrow" aria-hidden="true">
+                        <ArrowUp size={16} />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <div
+                className="welcome-trust hero-in"
+                style={{ animationDelay: "360ms" }}
+              >
                 <span>
-                  <Zap size={13} /> Powered by NVIDIA
+                  <Zap size={13} /> NVIDIA-powered responses
                 </span>
+                <i aria-hidden="true" />
                 <span>
-                  Private by design · Local conversation history
+                  <span className="trust-device-dot" aria-hidden="true" />
+                  Conversation history saved on this device
                 </span>
               </div>
             </div>
