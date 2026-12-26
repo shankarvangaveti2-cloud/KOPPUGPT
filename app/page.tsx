@@ -167,17 +167,13 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 const MessageArticle = memo(function MessageArticle({
   m,
   isCopied,
-  isModelExpanded,
   onCopy,
-  onToggleModel,
   onEditUser,
   onRegenerate,
 }: {
   m: Message;
   isCopied: boolean;
-  isModelExpanded: boolean;
   onCopy: (id: string, content: string) => void;
-  onToggleModel: (id: string) => void;
   onEditUser: (id: string, content: string) => void;
   onRegenerate: (id: string) => void;
 }) {
@@ -233,108 +229,20 @@ const MessageArticle = memo(function MessageArticle({
               </div>
             )}
 
-            {m.role === "assistant" &&
-              (m.content || m.modelId || m.reportedModelId) && (
+            {m.role === "assistant" && m.content && (
               <div className="message-actions">
-                {m.content && (
-                  <button onClick={() => onCopy(m.id, m.content)}>
-                    {isCopied
-                      ? <Check size={13} />
-                      : <Copy size={13} />}
-                    {isCopied ? "Copied" : "Copy"}
-                  </button>
-                )}
+                <button onClick={() => onCopy(m.id, m.content)}>
+                  {isCopied
+                    ? <Check size={13} />
+                    : <Copy size={13} />}
+                  {isCopied ? "Copied" : "Copy"}
+                </button>
 
                 {m.status !== "streaming" && (
                   <button onClick={() => onRegenerate(m.id)}>
                     <RotateCw size={13} />
                     {m.status === "error" ? "Retry" : "Regenerate"}
                   </button>
-                )}
-
-                {m.fallbackUsed && (
-                  <span className="model-info-kind">
-                    Auto fallback used
-                  </span>
-                )}
-
-                {(m.modelId || m.reportedModelId) && (
-                  <span className="model-info">
-                    <button
-                      type="button"
-                      className="model-info-toggle"
-                      aria-expanded={isModelExpanded}
-                      aria-label={
-                        isModelExpanded
-                          ? "Hide model details"
-                          : "Reveal model details"
-                      }
-                      title={m.reportedModelId ?? m.modelId}
-                      onClick={() => onToggleModel(m.id)}
-                    >
-                      {m.reportedModelId &&
-                      m.modelId &&
-                      m.reportedModelId !== m.modelId
-                        ? m.reportedModelId
-                        : (m.modelName ??
-                          m.reportedModelId ??
-                          m.modelId)}
-                    </button>
-
-                    {isModelExpanded && (
-                      <>
-                      {(m.reportedModelId &&
-                      m.modelId &&
-                      m.reportedModelId !== m.modelId ? (
-                        <>
-                          <span className="model-info-kind">
-                            Reported by NVIDIA
-                          </span>
-                          <code className="model-id">
-                            {m.reportedModelId}
-                          </code>
-                          <span className="model-info-kind">
-                            Resolved by ShankarGPT
-                          </span>
-                          <code className="model-id">{m.modelId}</code>
-                        </>
-                      ) : (
-                        <>
-                          <span className="model-info-kind">
-                            {m.reportedModelId
-                              ? "Reported by NVIDIA · Resolved by ShankarGPT"
-                              : "Resolved by ShankarGPT"}
-                          </span>
-                          <code className="model-id">
-                            {m.reportedModelId ?? m.modelId}
-                          </code>
-                        </>
-                      ))}
-                      {(m.requestedMode || m.category || m.fallbackUsed) && (
-                        <>
-                          <span className="model-info-kind">
-                            {m.autoRouted ? "Auto routed" : "Requested mode"}
-                          </span>
-                          <code className="model-id">
-                            {m.autoRouted
-                              ? `Auto \u2192 ${m.category ?? m.requestedMode ?? ""}`
-                              : (m.requestedMode ?? m.category ?? "")}
-                          </code>
-                          {m.fallbackUsed && (
-                            <>
-                              <span className="model-info-kind">
-                                Auto fallback (primary failed before streaming)
-                              </span>
-                              <code className="model-id">
-                                {m.fallbackFromModelId ?? "earlier model"}
-                              </code>
-                            </>
-                          )}
-                        </>
-                      )}
-                      </>
-                    )}
-                  </span>
                 )}
               </div>
             )}
@@ -367,8 +275,6 @@ export default function Home() {
   const [inputFocused, setInputFocused] = useState(false);
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
-  // Message whose full model ID is currently revealed, if any.
-  const [expandedModel, setExpandedModel] = useState<string | null>(null);
   const [folderName, setFolderName] = useState("");
   const [showFolderInput, setShowFolderInput] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
@@ -1443,10 +1349,6 @@ export default function Home() {
     setTimeout(() => setCopied(null), 1400);
   }, []);
 
-  const toggleModelInfo = useCallback((id: string) => {
-    setExpandedModel(prev => (prev === id ? null : id));
-  }, []);
-
   const exportData = () => {
     const blob = new Blob(
       [
@@ -1956,9 +1858,7 @@ export default function Home() {
                   key={m.id}
                   m={m}
                   isCopied={copied === m.id}
-                  isModelExpanded={expandedModel === m.id}
                   onCopy={copy}
-                  onToggleModel={toggleModelInfo}
                   onEditUser={editAndResend}
                   onRegenerate={regenerate}
                 />

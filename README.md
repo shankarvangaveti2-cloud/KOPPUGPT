@@ -58,7 +58,7 @@ The request pipeline is deliberately lean: rate limiting, body parsing/validatio
 
 The client already batches streamed renders (80 ms, widened to 200 ms for long answers) and memoizes historical message rows, so token chunks do not re-render the transcript; the first visible content is flushed immediately. The per-request timing log separates application overhead (`rateLimitMs`, `bodyReadMs`, `parseMs`, `routeMs`, `contextMs`, `backendOverheadMs`, `firstByteForwardedMs`) from provider latency (`upstreamResponseMs`, `firstChunkMs`, `firstContentMs`) so the two are never confused.
 
-There is no environment-variable model setting. **Manual modes never fall back**: if the resolved model is unavailable, the request fails with an error naming that model. **Auto mode has exactly one controlled fallback**: the server buffers the upstream stream until the first *visible* content (`delta.content`; reasoning-only deltas never commit an attempt). If the primary fails before any visible content reaches the client - connection failure, upstream 404/5xx, empty/reasoning-only stream end, or the Auto first-content budget expiring - the buffered attempt is discarded and retried once with the fallback category (`AUTO_FALLBACK_CATEGORY` in `lib/ai/models.ts`). Never for auth failures (401/403), invalid requests, client cancellation, overall-deadline expiry, or upstream 429 (a 429 is an account-wide limit; another model request would just burn provider quota, so the client gets a clear 429). Never after visible content, never in a loop, and both attempts share one 300s overall deadline. The fallback is disclosed in response headers (`x-shankargpt-fallback-used`, `x-shankargpt-fallback-from-model-id`), in the timing logs (`attemptedModelIds`, `fallbackUsed`), and on the message's attribution ("Auto fallback used").
+There is no environment-variable model setting. **Manual modes never fall back**: if the resolved model is unavailable, the request fails with an error naming that model. **Auto mode has exactly one controlled fallback**: the server buffers the upstream stream until the first *visible* content (`delta.content`; reasoning-only deltas never commit an attempt). If the primary fails before any visible content reaches the client - connection failure, upstream 404/5xx, empty/reasoning-only stream end, or the Auto first-content budget expiring - the buffered attempt is discarded and retried once with the fallback category (`AUTO_FALLBACK_CATEGORY` in `lib/ai/models.ts`). Never for auth failures (401/403), invalid requests, client cancellation, overall-deadline expiry, or upstream 429 (a 429 is an account-wide limit; another model request would just burn provider quota, so the client gets a clear 429). Never after visible content, never in a loop, and both attempts share one 300s overall deadline. The fallback is disclosed in response headers (`x-shankargpt-fallback-used`, `x-shankargpt-fallback-from-model-id`) and in the timing logs (`attemptedModelIds`, `fallbackUsed`), and is stored as internal message metadata (not shown in the chat UI).
 
 Auto also has a **first-visible-content budget**: GLM-5.3-Flash (production first content once took ~112s) gets 20s by default (`firstContentBudgetMs` in `lib/ai/models.ts`, overridable for all Auto models via `KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS`). Models without measured latency evidence (notably the Reasoning model) get no aggressive deadline. Manual mode never uses this budget - an explicit choice keeps the generous phased timeouts.
 
@@ -81,14 +81,14 @@ NVIDIA_API_KEY=... npm run benchmark -- --glm-effort low    # GLM reasoning A/B 
 
 Without `NVIDIA_API_KEY` the tool writes a `not_executed_no_api_key` report and exits non-zero; it never invents results. Treat `benchmark-results.json` as local scratch output (gitignored).
 
-### Model transparency
+### Model attribution (internal)
 
-Every response is attributed to the exact model involved, distinguishing two facts:
+Model attribution is collected and stored, but **not displayed in the chat UI**: assistant messages show their content and the normal Copy/Regenerate actions only, with no model name, model-details toggle, or attribution panel underneath. Two facts are still distinguished internally:
 
-- **Resolved by ShankarGPT** — the model the backend selected for the requested category (reported via `x-shankargpt-model-id` / `x-shankargpt-model-name` headers). Alone, this does not prove NVIDIA served that model.
+- **Resolved by ShankarGPT** — the model the backend selected for the requested category (from the `x-shankargpt-model-id` / `x-shankargpt-model-name` headers). Alone, this does not prove NVIDIA served that model.
 - **Reported by NVIDIA** — the model reported in the upstream stream metadata, when NVIDIA provides it.
 
-The UI shows the display name beside each response's actions; expanding it reveals the full ID(s) and which side reported them. Attribution is stored per message (IndexedDB), so it survives reloads and mode/conversation switches.
+Attribution is stored per message (IndexedDB) for debugging, benchmarking, and exports, and is included in the backend timing logs; the top model selector and composer mode label are unchanged.
 
 ## Current implementation
 - Next.js App Router + TypeScript
